@@ -20,11 +20,43 @@ static ngx_int_t ngx_event_pipe_drain_chains(ngx_event_pipe_t *p);
 
 
 ngx_int_t
+ngx_event_pipe_init_source(ngx_event_pipe_t *p, ngx_connection_t *c,
+    ngx_buf_t *header)
+{
+    if (p->ops) {
+        /* Producer input already owns all body bytes. */
+        return header->pos == header->last ? NGX_OK : NGX_ERROR;
+    }
+
+    p->preread_bufs = ngx_alloc_chain_link(p->pool);
+    if (p->preread_bufs == NULL) {
+        return NGX_ERROR;
+    }
+
+    p->upstream = c;
+    p->preread_bufs->buf = header;
+    p->preread_bufs->next = NULL;
+    p->preread_size = header->last - header->pos;
+    p->free_bufs = 1;
+
+    /* read_upstream() will advance last as if it had read these bytes. */
+    header->recycled = 1;
+    header->last = header->pos;
+
+    return NGX_OK;
+}
+
+
+ngx_int_t
 ngx_event_pipe(ngx_event_pipe_t *p, ngx_int_t do_write)
 {
     ngx_int_t     rc;
     ngx_uint_t    flags;
     ngx_event_t  *rev, *wev;
+
+    if (p->ops) {
+        return p->ops->run(p, do_write);
+    }
 
     for ( ;; ) {
         if (do_write) {
@@ -97,6 +129,40 @@ ngx_event_pipe(ngx_event_pipe_t *p, ngx_int_t do_write)
     }
 
     return NGX_OK;
+}
+
+
+ngx_uint_t
+ngx_event_pipe_input_complete(ngx_event_pipe_t *p)
+{
+    if (p->ops) {
+        return p->ops->input_complete(p);
+    }
+
+    return p->upstream_done || p->upstream_eof || p->upstream_error;
+}
+
+
+ngx_int_t
+ngx_event_pipe_input_error(ngx_event_pipe_t *p)
+{
+    if (p->ops) {
+        p->ops->input_error(p);
+        return p->ops->run(p, 0);
+    }
+
+    p->upstream_error = 1;
+
+    return NGX_OK;
+}
+
+
+void
+ngx_event_pipe_input_cancel(ngx_event_pipe_t *p)
+{
+    if (p->ops) {
+        p->ops->cancel(p);
+    }
 }
 
 
