@@ -139,6 +139,7 @@ typedef struct {
     ngx_buf_t                                 *buffer;
     ngx_http_proxy_v2_control_t               *input_reply;
     ngx_uint_t                                 input_stream_id;
+    ngx_uint_t                                 ending_stream_id;
     ngx_uint_t                                 input_frames;
     ngx_uint_t                                 parse_count;
     size_t                                     input_bytes;
@@ -2260,7 +2261,6 @@ ngx_http_proxy_v2_finish_response(ngx_http_request_t *r,
     }
 
     stream->done = 1;
-    ngx_http_proxy_v2_stop_output(stream);
 
     return NGX_OK;
 }
@@ -2541,7 +2541,9 @@ ngx_http_proxy_v2_process_frame(ngx_http_proxy_v2_session_t *sess,
 
     target = ngx_http_proxy_v2_find_stream(sess, sess->stream_id);
 
-    if (target && (target->exited || target->done)) {
+    if (target && (target->exited || target->input_closed)
+        && (target->id != sess->ending_stream_id || target->failure))
+    {
         target = NULL;
     }
 
@@ -7353,7 +7355,9 @@ ngx_http_proxy_v2_finish_input(ngx_http_proxy_v2_stream_t *stream)
 
     /* Dispatch available controls once; leave live payload with its owner. */
     if (!sess->closing) {
+        sess->ending_stream_id = stream->id;
         rc = ngx_http_proxy_v2_read_session(sess, &target);
+        sess->ending_stream_id = 0;
 
         if (rc == NGX_DECLINED) {
             target->read.ready = 1;
@@ -7418,6 +7422,19 @@ ngx_http_proxy_v2_close_input(ngx_http_proxy_v2_stream_t *stream)
     stream->input_closed = 1;
     ngx_http_proxy_v2_release_stream(stream);
     ngx_http_proxy_v2_cancel_window_updates(stream->session, stream->id);
+
+    /* Final headers alone can precede a full-duplex request body exchange. */
+
+    ngx_http_proxy_v2_stop_output(stream);
+
+    if (stream->failure) {
+        (void) ngx_http_proxy_v2_fail_stream(stream, stream->failure,
+                                             stream->error);
+
+    } else if (!stream->output_closed) {
+        (void) ngx_http_proxy_v2_cancel_stream(stream, NGX_HTTP_PROXY_V2_CANCEL);
+    }
+
     ngx_http_proxy_v2_read_timer(stream->request);
 
     if (stream->failure) {
