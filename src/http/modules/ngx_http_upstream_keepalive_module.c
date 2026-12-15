@@ -36,6 +36,8 @@ typedef struct {
     ngx_sockaddr_t                     sockaddr;
 
     ngx_http_upstream_conf_t          *tag;
+    ngx_int_t                        (*match)(ngx_http_upstream_t *u,
+                                              ngx_connection_t *c);
 
 } ngx_http_upstream_keepalive_cache_t;
 
@@ -233,6 +235,12 @@ ngx_http_upstream_get_keepalive_peer(ngx_peer_connection_t *pc, void *data)
         item = ngx_queue_data(q, ngx_http_upstream_keepalive_cache_t, queue);
         c = item->connection;
 
+        if (item->match != kp->upstream->match_cached
+            || (item->match && item->match(kp->upstream, c) != NGX_OK))
+        {
+            continue;
+        }
+
         if (kp->conf->local && item->tag != kp->upstream->conf) {
             continue;
         }
@@ -351,6 +359,7 @@ ngx_http_upstream_free_keepalive_peer(ngx_peer_connection_t *pc, void *data,
 
     item->connection = c;
     item->tag = u->conf;
+    item->match = u->match_cached;
 
     pc->connection = NULL;
 
