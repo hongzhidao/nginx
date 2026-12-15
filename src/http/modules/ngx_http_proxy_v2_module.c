@@ -10,8 +10,8 @@
 #include <ngx_config.h>
 #include <ngx_core.h>
 #include <ngx_http.h>
-#include <ngx_http_upstream_keepalive_module.h>
 #include <ngx_http_proxy_module.h>
+#include <ngx_http_upstream_keepalive_module.h>
 
 
 /* Upstream's initial header/trailer arrays and amortized list growth. */
@@ -50,6 +50,11 @@ typedef enum {
     ngx_http_proxy_v2_st_payload,
     ngx_http_proxy_v2_st_padding
 } ngx_http_proxy_v2_state_e;
+
+
+typedef struct {
+    ngx_queue_t                    idle;
+} ngx_http_proxy_v2_srv_conf_t;
 
 
 typedef enum {
@@ -93,8 +98,15 @@ typedef struct {
 
 
 typedef struct {
+    ngx_rbtree_node_t                          node;
+    ngx_queue_t                                queue;
+    ngx_http_proxy_v2_srv_conf_t              *srv_conf;
     ngx_http_upstream_srv_conf_t              *upstream;
     ngx_http_upstream_conf_t                  *conf;
+    const ngx_http_upstream_keepalive_conf_t  *keepalive;
+#if (NGX_HTTP_UPSTREAM_KEEPALIVE)
+    ngx_http_upstream_keepalive_cache_t       *idle_slot;
+#endif
     ngx_sockaddr_t                             sockaddr;
     socklen_t                                  socklen;
 
@@ -132,8 +144,10 @@ typedef struct {
     ngx_event_t                                output_timer;
     ngx_event_t                                control_timer;
     ngx_event_t                                read;
+    ngx_event_t                                idle_timer;
     ngx_msec_t                                 output_deadline;
     ngx_msec_t                                 control_deadline;
+    ngx_msec_t                                 idle_deadline;
     ngx_buf_t                                 *buffer;
     ngx_http_proxy_v2_control_t               *input_reply;
     ngx_uint_t                                 input_stream_id;
@@ -197,6 +211,8 @@ typedef struct {
     unsigned                                   field_huffman:1;
     unsigned                                   header_discard:1;
     unsigned                                   goaway:1;
+    unsigned                                   registered:1;
+    unsigned                                   idle:1;
     unsigned                                   closing:1;
     unsigned                                   writing:1;
     unsigned                                   reading:1;
@@ -629,14 +645,19 @@ static void ngx_http_proxy_v2_detach_stream(
     ngx_http_proxy_v2_stream_t *stream);
 static ngx_http_proxy_v2_stream_t *ngx_http_proxy_v2_find_stream(
     ngx_http_proxy_v2_session_t *sess, ngx_uint_t id);
+static ngx_rbtree_key_t ngx_http_proxy_v2_session_key(ngx_http_upstream_t *u);
+static ngx_http_proxy_v2_session_t *
+    ngx_http_proxy_v2_find_session(ngx_http_upstream_t *u);
+static ngx_int_t ngx_http_proxy_v2_match_session(
+    ngx_http_proxy_v2_session_t *sess, ngx_http_upstream_t *u);
 static ngx_int_t ngx_http_proxy_v2_reusable_session(
     ngx_http_proxy_v2_session_t *sess, ngx_uint_t reserved);
 static ngx_int_t ngx_http_proxy_v2_stream_capacity(
     ngx_http_proxy_v2_session_t *sess, ngx_uint_t reserved);
-static ngx_http_proxy_v2_session_t *
-    ngx_http_proxy_v2_find_session(ngx_connection_t *c);
-static ngx_int_t ngx_http_proxy_v2_match_cached(ngx_http_upstream_t *u,
-    ngx_connection_t *c);
+static ngx_int_t ngx_http_proxy_v2_check_session(
+    ngx_http_proxy_v2_session_t *sess);
+static ngx_int_t ngx_http_proxy_v2_retain_session(
+    ngx_http_proxy_v2_session_t *sess);
 static ngx_http_proxy_v2_session_t *
     ngx_http_proxy_v2_create_session(ngx_http_request_t *r);
 static void ngx_http_proxy_v2_init_session(
@@ -646,11 +667,19 @@ static u_char *ngx_http_proxy_v2_log_error(ngx_log_t *log, u_char *buf,
 static void ngx_http_proxy_v2_close_connection(ngx_connection_t *c);
 static ngx_int_t ngx_http_proxy_v2_shutdown(ngx_connection_t *c,
     ngx_connection_handler_pt handler);
+static void ngx_http_proxy_v2_discard_connection(ngx_connection_t *c);
+static void ngx_http_proxy_v2_close_peer_connection(ngx_connection_t *c);
 static void ngx_http_proxy_v2_clear_peer_connection(ngx_http_upstream_t *u,
     ngx_connection_t *c);
 static void ngx_http_proxy_v2_close_session(ngx_http_proxy_v2_session_t *sess);
 static void ngx_http_proxy_v2_release_session(
     ngx_http_proxy_v2_session_t *sess);
+static void ngx_http_proxy_v2_remove_idle(ngx_http_proxy_v2_session_t *sess);
+#if (NGX_HTTP_UPSTREAM_KEEPALIVE)
+static void ngx_http_proxy_v2_evict(ngx_connection_t *c);
+#endif
+static void ngx_http_proxy_v2_idle_session(ngx_http_proxy_v2_session_t *sess);
+static void ngx_http_proxy_v2_idle_timeout(ngx_event_t *ev);
 static ngx_int_t ngx_http_proxy_v2_get_peer(ngx_peer_connection_t *pc,
     void *data);
 static void ngx_http_proxy_v2_free_peer(ngx_peer_connection_t *pc, void *data,
@@ -671,6 +700,7 @@ static void ngx_http_proxy_v2_session_cleanup(void *data);
 static void ngx_http_proxy_v2_abort_request(ngx_http_request_t *r);
 static void ngx_http_proxy_v2_finalize_request(ngx_http_request_t *r,
     ngx_int_t rc);
+static void *ngx_http_proxy_v2_create_srv_conf(ngx_conf_t *cf);
 static ngx_int_t ngx_http_proxy_v2_init_process(ngx_cycle_t *cycle);
 static void ngx_http_proxy_v2_exit_process(ngx_cycle_t *cycle);
 
@@ -682,7 +712,7 @@ static ngx_http_module_t  ngx_http_proxy_v2_module_ctx = {
     NULL,                                  /* create main configuration */
     NULL,                                  /* init main configuration */
 
-    NULL,                                  /* create server configuration */
+    ngx_http_proxy_v2_create_srv_conf,     /* create server configuration */
     NULL,                                  /* merge server configuration */
 
     NULL,                                  /* create location configuration */
@@ -706,7 +736,10 @@ ngx_module_t  ngx_http_proxy_v2_module = {
 };
 
 
+static ngx_rbtree_t       ngx_http_proxy_v2_sessions;
+static ngx_rbtree_node_t  ngx_http_proxy_v2_sessions_sentinel;
 static ngx_queue_t        ngx_http_proxy_v2_sessions_queue;
+static ngx_queue_t        ngx_http_proxy_v2_closing;
 
 
 static const ngx_event_pipe_ops_t  ngx_http_proxy_v2_pipe_ops = {
@@ -791,7 +824,6 @@ ngx_http_proxy_v2_handler(ngx_http_request_t *r)
     u->reinit_request = ngx_http_proxy_v2_reinit_request;
     u->init_peer = ngx_http_proxy_v2_init_peer;
     u->init_connection = ngx_http_proxy_v2_init_stream;
-    u->match_cached = ngx_http_proxy_v2_match_cached;
     u->process_header = ngx_http_proxy_v2_process_header;
     u->abort_request = ngx_http_proxy_v2_abort_request;
     u->finalize_request = ngx_http_proxy_v2_finalize_request;
@@ -7466,6 +7498,7 @@ ngx_http_proxy_v2_finish_session(ngx_http_proxy_v2_session_t *sess)
         return;
     }
 
+    ngx_http_proxy_v2_remove_idle(sess);
     sess->finishing = 1;
     ngx_http_proxy_v2_drain_output(sess);
 }
@@ -7530,6 +7563,7 @@ ngx_http_proxy_v2_write_handler(ngx_event_t *ev)
         }
     }
 
+    ngx_http_proxy_v2_idle_session(sess);
     ngx_http_proxy_v2_release_session(sess);
 }
 
@@ -8159,6 +8193,11 @@ ngx_http_proxy_v2_read_handler(ngx_event_t *ev)
         return;
     }
 
+    if (sess->idle && ngx_http_proxy_v2_retain_session(sess) != NGX_OK) {
+        ngx_http_proxy_v2_close_session(sess);
+        return;
+    }
+
     sess->ref_count++;
 
     /* Only this next-turn continuation replenishes the shared input budget. */
@@ -8193,10 +8232,11 @@ ngx_http_proxy_v2_read_handler(ngx_event_t *ev)
         rc = NGX_ERROR;
     }
 
-    if (rc == NGX_ERROR) {
+    if (rc == NGX_ERROR || (sess->idle && sess->goaway)) {
         ngx_http_proxy_v2_close_session(sess);
     }
 
+    ngx_http_proxy_v2_idle_session(sess);
     ngx_http_proxy_v2_release_session(sess);
 }
 
@@ -8259,18 +8299,7 @@ ngx_http_proxy_v2_init_stream(ngx_http_request_t *r)
     sess = peer->session;
 
     if (sess == NULL) {
-        if (r->upstream->peer.cached) {
-            sess = ngx_http_proxy_v2_find_session(r->upstream->peer.connection);
-            if (sess) {
-                ngx_queue_insert_tail(&ngx_http_proxy_v2_sessions_queue,
-                                      &sess->sessions_queue);
-                ngx_http_proxy_v2_init_session(sess);
-            }
-
-        } else {
-            sess = ngx_http_proxy_v2_create_session(r);
-        }
-
+        sess = ngx_http_proxy_v2_create_session(r);
         if (sess == NULL) {
             return NGX_ERROR;
         }
@@ -8669,6 +8698,7 @@ ngx_http_proxy_v2_create_stream(ngx_http_request_t *r,
     sess->nopening++;
 
     sess->last_stream_id = stream->id;
+    ngx_http_proxy_v2_remove_idle(sess);
 
     peer->session = sess;
     peer->stream = stream;
@@ -8863,72 +8893,82 @@ ngx_http_proxy_v2_find_stream(ngx_http_proxy_v2_session_t *sess, ngx_uint_t id)
 }
 
 
-static ngx_int_t
-ngx_http_proxy_v2_reusable_session(ngx_http_proxy_v2_session_t *sess,
-    ngx_uint_t reserved)
+static ngx_rbtree_key_t
+ngx_http_proxy_v2_session_key(ngx_http_upstream_t *u)
 {
-    ngx_connection_t  *c;
+    uint32_t  hash;
 
-    if (ngx_http_proxy_v2_stream_capacity(sess, reserved) != NGX_OK)
-    {
-        return NGX_DECLINED;
-    }
+    ngx_crc32_init(hash);
+    ngx_crc32_update(&hash, (u_char *) &u->upstream, sizeof(u->upstream));
+    ngx_crc32_update(&hash, (u_char *) &u->conf, sizeof(u->conf));
+    ngx_crc32_update(&hash, (u_char *) u->peer.sockaddr, u->peer.socklen);
+    ngx_crc32_final(hash);
 
-    /* Socket callbacks can precede already elapsed output timers. */
-
-    if ((sess->output_timer.timer_set
-         && (ngx_msec_int_t) (sess->output_deadline - ngx_current_msec) <= 0)
-        || (sess->control_timer.timer_set
-            && (ngx_msec_int_t) (sess->control_deadline - ngx_current_msec)
-               <= 0))
-    {
-        return NGX_DECLINED;
-    }
-
-    c = sess->connection;
-    if (c->error || c->close || c->read->eof || c->read->error
-        || c->read->timedout || c->write->error || c->write->timedout
-        || ngx_terminate || ngx_exiting)
-    {
-        return NGX_DECLINED;
-    }
-
-    return NGX_OK;
-}
-
-
-static ngx_int_t
-ngx_http_proxy_v2_stream_capacity(ngx_http_proxy_v2_session_t *sess,
-    ngx_uint_t reserved)
-{
-    if (sess->closing || sess->connection == NULL || sess->finishing
-        || sess->goaway
-        || sess->nstreams >= NGX_HTTP_PROXY_V2_MAX_STREAMS
-        || reserved > sess->nreserved
-        || sess->nreserved - reserved >= NGX_HTTP_PROXY_V2_MAX_STREAMS
-        || sess->nactive >= sess->max_streams
-        || sess->nopening >= sess->max_streams - sess->nactive
-        || sess->last_stream_id >= 0x7fffffff)
-    {
-        return NGX_DECLINED;
-    }
-
-    return NGX_OK;
+    return hash;
 }
 
 
 static ngx_http_proxy_v2_session_t *
-ngx_http_proxy_v2_find_session(ngx_connection_t *c)
+ngx_http_proxy_v2_find_session(ngx_http_upstream_t *u)
 {
-    ngx_pool_cleanup_t  *cln;
+    ngx_rbtree_key_t              key;
+    ngx_rbtree_node_t            *node, *next, *first, *sentinel;
+    ngx_http_proxy_v2_session_t  *sess, *idle;
 
-    for (cln = c->pool->cleanup; cln; cln = cln->next) {
-        if (cln->handler == ngx_http_proxy_v2_session_cleanup) {
-            return cln->data;
+    key = ngx_http_proxy_v2_session_key(u);
+    node = ngx_http_proxy_v2_sessions.root;
+    sentinel = ngx_http_proxy_v2_sessions.sentinel;
+    first = NULL;
+    idle = NULL;
+
+    /* Equal keys can be on either side after tree rotations. */
+
+    while (node != sentinel) {
+        if (key > node->key) {
+            node = node->right;
+
+        } else {
+            if (key == node->key) {
+                first = node;
+            }
+
+            node = node->left;
         }
     }
 
-    return NULL;
+    for (node = first; node && node->key == key; node = next) {
+        next = ngx_rbtree_next(&ngx_http_proxy_v2_sessions, node);
+        sess = ngx_rbtree_data(node, ngx_http_proxy_v2_session_t, node);
+
+        if (sess->closing || (!sess->idle && sess->nstreams == 0)
+            || ngx_http_proxy_v2_match_session(sess, u) != NGX_OK)
+        {
+            continue;
+        }
+
+        if (sess->idle
+            && (ngx_http_proxy_v2_retain_session(sess) != NGX_OK
+                || (ngx_msec_int_t) (ngx_current_msec
+                                     - sess->idle_timer.timer.key) >= 0))
+        {
+            ngx_http_proxy_v2_close_session(sess);
+            continue;
+        }
+
+        if (ngx_http_proxy_v2_reusable_session(sess, 0) != NGX_OK) {
+            continue;
+        }
+
+        if (sess->nstreams) {
+            return sess;
+        }
+
+        if (idle == NULL) {
+            idle = sess;
+        }
+    }
+
+    return idle;
 }
 
 
@@ -8990,19 +9030,143 @@ ngx_http_proxy_v2_match_session(ngx_http_proxy_v2_session_t *sess,
 
 
 static ngx_int_t
-ngx_http_proxy_v2_match_cached(ngx_http_upstream_t *u, ngx_connection_t *c)
+ngx_http_proxy_v2_reusable_session(ngx_http_proxy_v2_session_t *sess,
+    ngx_uint_t reserved)
 {
-    ngx_http_proxy_v2_session_t  *sess;
+    ngx_connection_t  *c;
 
-    sess = ngx_http_proxy_v2_find_session(c);
-    if (sess == NULL || sess->nstreams || sess->goaway
-        || sess->header_stream_id || sess->last_stream_id >= 0x7fffffff
-        || sess->state != ngx_http_proxy_v2_st_start)
+    if (ngx_http_proxy_v2_check_session(sess) != NGX_OK
+        || ngx_http_proxy_v2_stream_capacity(sess, reserved) != NGX_OK)
     {
         return NGX_DECLINED;
     }
 
-    return ngx_http_proxy_v2_match_session(sess, u);
+    if (sess->idle
+        && (ngx_msec_int_t) (sess->idle_timer.timer.key - ngx_current_msec)
+           <= 0)
+    {
+        return NGX_DECLINED;
+    }
+
+    /* Socket callbacks can precede already elapsed output timers. */
+
+    if ((sess->output_timer.timer_set
+         && (ngx_msec_int_t) (sess->output_deadline - ngx_current_msec) <= 0)
+        || (sess->control_timer.timer_set
+            && (ngx_msec_int_t) (sess->control_deadline - ngx_current_msec)
+               <= 0))
+    {
+        return NGX_DECLINED;
+    }
+
+    /* Active checkout does not require a quiescent transport. */
+
+    if (sess->nstreams) {
+        return NGX_OK;
+    }
+
+    c = sess->connection;
+
+    if (!sess->preface_sent) {
+        return NGX_DECLINED;
+    }
+
+#if (NGX_HTTP_SSL)
+    if (c->ssl && c->ssl->saved_read_handler) {
+        ngx_post_event(&sess->write, &ngx_posted_next_events);
+        return NGX_DECLINED;
+    }
+
+    if (c->ssl
+        && (c->ssl->saved_write_handler || SSL_pending(c->ssl->connection)))
+    {
+        ngx_http_proxy_v2_post_read(sess);
+        return NGX_DECLINED;
+    }
+#endif
+
+    if (c->read->ready || c->read->posted) {
+        ngx_http_proxy_v2_post_read(sess);
+        return NGX_DECLINED;
+    }
+
+    if (sess->state != ngx_http_proxy_v2_st_start
+        || sess->header_stream_id || sess->input_stream_id
+        || ngx_http_proxy_v2_output_pending(sess)
+        || (sess->buffer && sess->buffer->pos != sess->buffer->last))
+    {
+        return NGX_DECLINED;
+    }
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_proxy_v2_stream_capacity(ngx_http_proxy_v2_session_t *sess,
+    ngx_uint_t reserved)
+{
+    if (sess->closing || sess->connection == NULL || sess->finishing
+        || sess->goaway
+        || sess->nstreams >= NGX_HTTP_PROXY_V2_MAX_STREAMS
+        || reserved > sess->nreserved
+        || sess->nreserved - reserved >= NGX_HTTP_PROXY_V2_MAX_STREAMS
+        || sess->nactive >= sess->max_streams
+        || sess->nopening >= sess->max_streams - sess->nactive
+        || sess->last_stream_id >= 0x7fffffff)
+    {
+        return NGX_DECLINED;
+    }
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_proxy_v2_check_session(ngx_http_proxy_v2_session_t *sess)
+{
+    ngx_connection_t                   *c;
+    const ngx_http_upstream_keepalive_conf_t  *kcf;
+
+    if (sess->closing || sess->connection == NULL
+        || sess->finishing || sess->srv_conf == NULL
+        || sess->keepalive == NULL)
+    {
+        return NGX_DECLINED;
+    }
+
+    c = sess->connection;
+    kcf = sess->keepalive;
+
+    if (c->requests >= kcf->requests
+        || ngx_current_msec - c->start_time > kcf->time
+        || c->error
+        || c->close
+        || c->read->eof
+        || c->read->error
+        || c->read->timedout
+        || c->write->error
+        || c->write->timedout
+        || sess->goaway
+        || sess->last_stream_id >= 0x7fffffff
+        || ngx_terminate
+        || ngx_exiting)
+    {
+        return NGX_DECLINED;
+    }
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_proxy_v2_retain_session(ngx_http_proxy_v2_session_t *sess)
+{
+    if (ngx_http_proxy_v2_check_session(sess) != NGX_OK) {
+        return NGX_DECLINED;
+    }
+
+    return sess->keepalive->max_cached ? NGX_OK : NGX_DECLINED;
 }
 
 
@@ -9029,6 +9193,14 @@ ngx_http_proxy_v2_create_session(ngx_http_request_t *r)
 
     ngx_memzero(sess, sizeof(ngx_http_proxy_v2_session_t));
 
+    if (u->upstream && u->upstream->srv_conf) {
+        sess->srv_conf = ngx_http_conf_upstream_srv_conf(u->upstream,
+                                                     ngx_http_proxy_v2_module);
+    }
+
+#if (NGX_HTTP_UPSTREAM_KEEPALIVE)
+    sess->keepalive = ngx_http_upstream_get_keepalive_conf(u->upstream);
+#endif
 
     sess->upstream = u->upstream;
     sess->conf = u->conf;
@@ -9103,6 +9275,10 @@ ngx_http_proxy_v2_create_session(ngx_http_request_t *r)
     sess->control_timer.data = sess;
     sess->control_timer.log = &sess->log;
 
+    sess->idle_timer.handler = ngx_http_proxy_v2_idle_timeout;
+    sess->idle_timer.data = sess;
+    sess->idle_timer.log = &sess->log;
+
     sess->max_streams = (ngx_uint_t) -1;
     ngx_rbtree_init(&sess->streams, &sess->sentinel,
                     ngx_rbtree_insert_value);
@@ -9112,6 +9288,10 @@ ngx_http_proxy_v2_create_session(ngx_http_request_t *r)
     sess->recv_queued = NGX_HTTP_V2_MAX_WINDOW - NGX_HTTP_V2_DEFAULT_WINDOW;
 
     cln->handler = ngx_http_proxy_v2_session_cleanup;
+
+    sess->node.key = ngx_http_proxy_v2_session_key(u);
+    ngx_rbtree_insert(&ngx_http_proxy_v2_sessions, &sess->node);
+    sess->registered = 1;
 
     ngx_http_proxy_v2_init_session(sess);
 
@@ -9153,11 +9333,9 @@ ngx_http_proxy_v2_init_session(ngx_http_proxy_v2_session_t *sess)
     }
 #endif
 
-    if (!sess->preface_sent) {
-        sess->output_deadline = ngx_current_msec + sess->conf->send_timeout;
-        ngx_add_timer(&sess->output_timer, sess->conf->send_timeout);
-        ngx_post_event(&sess->write, &ngx_posted_next_events);
-    }
+    sess->output_deadline = ngx_current_msec + sess->conf->send_timeout;
+    ngx_add_timer(&sess->output_timer, sess->conf->send_timeout);
+    ngx_post_event(&sess->write, &ngx_posted_next_events);
 }
 
 
@@ -9183,52 +9361,65 @@ ngx_http_proxy_v2_get_peer(ngx_peer_connection_t *pc, void *data)
     ngx_http_proxy_v2_peer_t  *peer = data;
 
     ngx_int_t                     rc;
-    ngx_queue_t                  *q;
-    const ngx_http_upstream_keepalive_conf_t  *kcf;
+    ngx_connection_t             *c;
+    ngx_http_upstream_t          *u;
     ngx_http_proxy_v2_session_t  *sess;
 
     peer->session = NULL;
+
     rc = peer->get(pc, peer->data);
-    if (rc != NGX_OK) {
+    if (rc != NGX_OK && rc != NGX_DONE) {
         return rc;
     }
 
-#if (NGX_HTTP_UPSTREAM_KEEPALIVE)
-    kcf = ngx_http_upstream_get_keepalive_conf(peer->request->upstream->upstream);
-#else
-    kcf = NULL;
-#endif
-    if (kcf == NULL) {
+    u = peer->request->upstream;
+
+    if (rc == NGX_DONE) {
+        c = pc->connection;
+        pc->connection = NULL;
+        pc->cached = 0;
+
+        if (c) {
+            ngx_http_proxy_v2_discard_connection(c);
+        }
+    }
+
+    sess = ngx_http_proxy_v2_find_session(u);
+    if (sess == NULL) {
         return NGX_OK;
     }
 
-    for (q = ngx_queue_head(&ngx_http_proxy_v2_sessions_queue);
-         q != ngx_queue_sentinel(&ngx_http_proxy_v2_sessions_queue);
-         q = ngx_queue_next(q))
-    {
-        sess = ngx_queue_data(q, ngx_http_proxy_v2_session_t, sessions_queue);
+    rc = ngx_http_proxy_v2_create_stream(peer->request, peer, sess, 1);
+    if (rc != NGX_OK) {
+        /* A refused candidate does not fail the selected peer attempt. */
 
-        if (sess->nstreams == 0 || sess->closing
-            || sess->connection->requests >= kcf->requests
-            || ngx_current_msec - sess->connection->start_time > kcf->time
-            || ngx_http_proxy_v2_match_session(sess, peer->request->upstream)
-               != NGX_OK)
-        {
-            continue;
-        }
-
-        rc = ngx_http_proxy_v2_create_stream(peer->request, peer, sess, 1);
-        if (rc == NGX_OK) {
-            pc->connection = &peer->stream->connection;
-            return NGX_DONE;
-        }
-
-        if (rc != NGX_BUSY) {
-            return NGX_ERROR;
-        }
+        return rc == NGX_BUSY ? NGX_OK : NGX_ERROR;
     }
 
-    return NGX_OK;
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, pc->log, 0,
+                   "http2 pool using connection %p", sess->connection);
+
+    pc->connection = &peer->stream->connection;
+    return NGX_DONE;
+}
+
+
+static void
+ngx_http_proxy_v2_remove_idle(ngx_http_proxy_v2_session_t *sess)
+{
+    if (sess->idle) {
+        if (sess->idle_timer.timer_set) {
+            ngx_del_timer(&sess->idle_timer);
+        }
+
+        ngx_queue_remove(&sess->queue);
+#if (NGX_HTTP_UPSTREAM_KEEPALIVE)
+        ngx_http_upstream_keepalive_release(sess->idle_slot);
+        sess->idle_slot = NULL;
+#endif
+        sess->idle = 0;
+        sess->connection->idle = 0;
+    }
 }
 
 
@@ -9264,6 +9455,7 @@ ngx_http_proxy_v2_close_session(ngx_http_proxy_v2_session_t *sess)
     }
 
     sess->ref_count++;
+    ngx_http_proxy_v2_remove_idle(sess);
     sess->closing = 1;
     c = sess->connection;
     failure = sess->input_error ? NGX_HTTP_UPSTREAM_FT_INVALID_HEADER
@@ -9322,6 +9514,7 @@ ngx_http_proxy_v2_close_connection(ngx_connection_t *c)
 
     sess = c->data;
 
+    ngx_http_proxy_v2_remove_idle(sess);
 
     sess->input_blocked = 0;
 
@@ -9372,6 +9565,7 @@ ngx_http_proxy_v2_close_connection(ngx_connection_t *c)
 
     sess->connection = NULL;
 
+    ngx_http_proxy_v2_session_cleanup(sess);
     ngx_http_proxy_v2_release_session(sess);
 }
 
@@ -9413,6 +9607,46 @@ ngx_http_proxy_v2_shutdown(ngx_connection_t *c, ngx_connection_handler_pt handle
 
 
 static void
+ngx_http_proxy_v2_discard_connection(ngx_connection_t *c)
+{
+    ngx_reusable_connection(c, 0);
+    ngx_queue_insert_tail(&ngx_http_proxy_v2_closing, &c->queue);
+
+    c->data = NULL;
+    c->log = ngx_cycle->log;
+    c->read->log = c->log;
+    c->write->log = c->log;
+
+    if (c->pool) {
+        c->pool->log = c->log;
+    }
+
+    ngx_http_proxy_v2_close_peer_connection(c);
+}
+
+
+static void
+ngx_http_proxy_v2_close_peer_connection(ngx_connection_t *c)
+{
+    ngx_pool_t  *pool;
+
+    if (ngx_http_proxy_v2_shutdown(c, ngx_http_proxy_v2_close_peer_connection)
+        == NGX_AGAIN)
+    {
+        return;
+    }
+
+    pool = c->pool;
+    ngx_queue_remove(&c->queue);
+    ngx_close_connection(c);
+
+    if (pool) {
+        ngx_destroy_pool(pool);
+    }
+}
+
+
+static void
 ngx_http_proxy_v2_release_session(ngx_http_proxy_v2_session_t *sess)
 {
     if (--sess->ref_count == 0) {
@@ -9429,10 +9663,10 @@ ngx_http_proxy_v2_free_peer(ngx_peer_connection_t *pc, void *data,
 {
     ngx_http_proxy_v2_peer_t  *peer = data;
 
-    ngx_connection_t                          *c;
     ngx_http_upstream_t                *u;
     ngx_http_proxy_v2_stream_t         *stream;
     ngx_http_proxy_v2_session_t        *sess;
+    const ngx_http_upstream_keepalive_conf_t  *kcf;
 
     u = peer->request->upstream;
     sess = peer->session;
@@ -9472,61 +9706,106 @@ ngx_http_proxy_v2_free_peer(ngx_peer_connection_t *pc, void *data,
     }
 
     pc->connection = NULL;
-    if (sess->nstreams) {
-        peer->free(pc, peer->data, state);
-        ngx_http_proxy_v2_release_session(sess);
+    peer->free(pc, peer->data, state);
+
+    if (sess->nstreams == 0) {
+        kcf = sess->keepalive;
+        if (kcf) {
+            sess->idle_deadline = ngx_current_msec + kcf->timeout;
+        }
+
+        ngx_http_proxy_v2_idle_session(sess);
+
+        if (sess->idle) {
+            ngx_http_proxy_v2_post_read(sess);
+        }
+    }
+
+    ngx_http_proxy_v2_release_session(sess);
+}
+
+
+#if (NGX_HTTP_UPSTREAM_KEEPALIVE)
+
+static void
+ngx_http_proxy_v2_evict(ngx_connection_t *c)
+{
+    ngx_http_proxy_v2_close_session(c->data);
+}
+
+#endif
+
+
+static void
+ngx_http_proxy_v2_idle_session(ngx_http_proxy_v2_session_t *sess)
+{
+    ngx_msec_t                          timeout;
+    ngx_connection_t                   *c;
+    ngx_http_proxy_v2_srv_conf_t       *conf;
+    const ngx_http_upstream_keepalive_conf_t  *kcf;
+
+    if (sess->nstreams || sess->idle || sess->closing
+        || sess->finishing)
+    {
         return;
     }
 
     c = sess->connection;
-    if (!sess->closing && c && !c->close && !c->error
-        && sess->ref_count == 2 && sess->preface_sent
-        && !sess->input_error && !sess->goaway
-        && sess->state == ngx_http_proxy_v2_st_start
-        && !sess->input_stream_id && !sess->header_stream_id
-        && (!sess->buffer || sess->buffer->pos == sess->buffer->last)
-        && !ngx_http_proxy_v2_output_pending(sess)
-#if (NGX_HTTP_SSL)
-        && !(c->ssl && (c->ssl->saved_write_handler || c->ssl->saved_read_handler
-                        || SSL_pending(c->ssl->connection)))
-#endif
-        && !ngx_exiting && !ngx_terminate)
+
+    if (ngx_http_proxy_v2_retain_session(sess) != NGX_OK
+        || (ngx_msec_int_t) (sess->idle_deadline - ngx_current_msec) <= 0
+        || ngx_handle_read_event(c->read, 0) != NGX_OK)
     {
-        /* keepalive may evict and destroy c->pool inside the free callback. */
-        ngx_queue_remove(&sess->sessions_queue);
-        ngx_queue_init(&sess->sessions_queue);
-        if (c->read->posted) {
-            ngx_delete_posted_event(c->read);
-        }
-
-        if (c->write->posted) {
-            ngx_delete_posted_event(c->write);
-        }
-
-        if (sess->read.posted) {
-            ngx_delete_posted_event(&sess->read);
-        }
-
-        if (sess->write.posted) {
-            ngx_delete_posted_event(&sess->write);
-        }
-
-#if (NGX_HTTP_SSL)
-        if (c->ssl) {
-            c->ssl->save_session = NULL;
-        }
-#endif
-
-        c->data = NULL;
-        pc->connection = c;
-        ngx_http_proxy_v2_release_session(sess);
-        peer->free(pc, peer->data, state);
+        ngx_http_proxy_v2_finish_session(sess);
         return;
     }
 
-    peer->free(pc, peer->data, state);
-    ngx_http_proxy_v2_finish_session(sess);
-    ngx_http_proxy_v2_release_session(sess);
+    /* Output owners keep the writer and their existing deadlines active. */
+
+    if (ngx_http_proxy_v2_output_pending(sess)) {
+        return;
+    }
+
+    conf = sess->srv_conf;
+    kcf = sess->keepalive;
+
+#if (NGX_HTTP_UPSTREAM_KEEPALIVE)
+    sess->idle_slot = ngx_http_upstream_keepalive_cache(sess->upstream, c,
+                                                      ngx_http_proxy_v2_evict);
+#endif
+
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, &sess->log, 0,
+                   "http2 pool saving connection %p", c);
+
+    if (c->read->timer_set) {
+        ngx_del_timer(c->read);
+    }
+
+    if (c->write->timer_set) {
+        ngx_del_timer(c->write);
+    }
+
+    c->idle = 1;
+    c->read->delayed = 0;
+
+    ngx_queue_insert_head(&conf->idle, &sess->queue);
+    sess->idle = 1;
+
+    timeout = ngx_min(sess->idle_deadline - ngx_current_msec,
+                      kcf->time - (ngx_current_msec - c->start_time));
+    ngx_add_timer(&sess->idle_timer, timeout);
+}
+
+
+static void
+ngx_http_proxy_v2_idle_timeout(ngx_event_t *ev)
+{
+    ngx_http_proxy_v2_session_t  *sess = ev->data;
+
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, &sess->log, 0,
+                   "http2 pool idle timeout");
+
+    ngx_http_proxy_v2_close_session(sess);
 }
 
 
@@ -9572,7 +9851,7 @@ ngx_http_proxy_v2_ssl_save_session(ngx_connection_t *c)
 
     sess = c->data;
 
-    if (sess->closing || sess->nstreams == 0) {
+    if (sess->closing || sess->idle || sess->nstreams == 0) {
         return;
     }
 
@@ -9608,9 +9887,14 @@ ngx_http_proxy_v2_ssl_save_session(ngx_connection_t *c)
 static void
 ngx_http_proxy_v2_session_cleanup(void *data)
 {
-    /* identifies the session in the connection pool */
+    ngx_http_proxy_v2_session_t  *sess = data;
 
-    return;
+    ngx_http_proxy_v2_remove_idle(sess);
+
+    if (sess->registered) {
+        ngx_rbtree_delete(&ngx_http_proxy_v2_sessions, &sess->node);
+        sess->registered = 0;
+    }
 }
 
 
@@ -9632,10 +9916,33 @@ ngx_http_proxy_v2_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
 }
 
 
+static void *
+ngx_http_proxy_v2_create_srv_conf(ngx_conf_t *cf)
+{
+    ngx_http_proxy_v2_srv_conf_t  *conf;
+
+    conf = ngx_pcalloc(cf->pool, sizeof(ngx_http_proxy_v2_srv_conf_t));
+    if (conf == NULL) {
+        return NULL;
+    }
+
+    ngx_queue_init(&conf->idle);
+
+    return conf;
+}
+
+
 static ngx_int_t
 ngx_http_proxy_v2_init_process(ngx_cycle_t *cycle)
 {
+    /* Preserve registrations across single-process configuration reloads. */
+
+    ngx_rbtree_init(&ngx_http_proxy_v2_sessions,
+                    &ngx_http_proxy_v2_sessions_sentinel,
+                    ngx_rbtree_insert_value);
+
     ngx_queue_init(&ngx_http_proxy_v2_sessions_queue);
+    ngx_queue_init(&ngx_http_proxy_v2_closing);
 
     return NGX_OK;
 }
@@ -9656,6 +9963,7 @@ ngx_http_proxy_v2_exit_process(ngx_cycle_t *cycle)
         sess = ngx_queue_data(q, ngx_http_proxy_v2_session_t, sessions_queue);
         sess->ref_count++;
 
+        ngx_http_proxy_v2_remove_idle(sess);
 
         while (sess->nstreams) {
             node = ngx_rbtree_min(sess->streams.root,
@@ -9688,5 +9996,21 @@ ngx_http_proxy_v2_exit_process(ngx_cycle_t *cycle)
         }
 
         ngx_http_proxy_v2_release_session(sess);
+    }
+
+    while (!ngx_queue_empty(&ngx_http_proxy_v2_closing)) {
+        q = ngx_queue_head(&ngx_http_proxy_v2_closing);
+        c = ngx_queue_data(q, ngx_connection_t, queue);
+
+#if (NGX_HTTP_SSL)
+        if (c->ssl) {
+            c->ssl->save_session = NULL;
+            ngx_ssl_ocsp_cleanup(c);
+            SSL_free(c->ssl->connection);
+            c->ssl = NULL;
+        }
+#endif
+
+        ngx_http_proxy_v2_close_peer_connection(c);
     }
 }
