@@ -412,6 +412,8 @@ static ngx_int_t ngx_http_proxy_v2_init_peer(ngx_http_request_t *r,
 static ngx_int_t ngx_http_proxy_v2_init_stream(ngx_http_request_t *r);
 static ngx_int_t ngx_http_proxy_v2_create_stream(ngx_http_request_t *r,
     ngx_http_proxy_v2_peer_t *peer);
+static ngx_int_t ngx_http_proxy_v2_stream_capacity(
+    ngx_http_proxy_v2_session_t *sess, ngx_uint_t reserved);
 static void ngx_http_proxy_v2_init_stream_connection(
     ngx_http_proxy_v2_stream_t *stream);
 static void ngx_http_proxy_v2_connection_handler(ngx_event_t *ev);
@@ -8419,28 +8421,45 @@ ngx_http_proxy_v2_read_payload(ngx_http_proxy_v2_stream_t *stream, u_char *buf,
 
 
 static ngx_int_t
+ngx_http_proxy_v2_stream_capacity(ngx_http_proxy_v2_session_t *sess,
+    ngx_uint_t reserved)
+{
+    if (sess->closing || sess->connection == NULL || sess->finishing
+        || sess->goaway
+        || sess->nstreams >= NGX_HTTP_PROXY_V2_MAX_STREAMS
+        || reserved > sess->nreserved
+        || sess->nreserved - reserved >= NGX_HTTP_PROXY_V2_MAX_STREAMS
+        || sess->nactive >= sess->max_streams
+        || (sess->nstreams && sess->nstreams >= sess->max_streams)
+        || sess->last_stream_id >= 0x7fffffff)
+    {
+        return NGX_DECLINED;
+    }
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
 ngx_http_proxy_v2_create_stream(ngx_http_request_t *r,
     ngx_http_proxy_v2_peer_t *peer)
 {
-    size_t                        budget;
-    ngx_int_t                     rc;
-    ngx_connection_t             *c;
+    size_t                       budget;
+    ngx_int_t                    rc;
+    ngx_event_pipe_t            *p;
+    ngx_http_upstream_t         *u;
     ngx_http_proxy_v2_stream_t   *stream;
     ngx_http_proxy_v2_session_t  *sess;
 
-    if (ngx_http_proxy_v2_init_header_budget(r, &budget) != NGX_OK) {
-        return NGX_ERROR;
-    }
-
     sess = peer->session;
 
-    /* Keep admission serial until shared response dispatch is available. */
-
-    if (sess->nstreams || sess->closing || sess->finishing
-        || sess->goaway)
+    if (sess->nstreams
+        || ngx_http_proxy_v2_stream_capacity(sess, 0) != NGX_OK)
     {
-        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "too many active http2 streams");
+        return NGX_BUSY;
+    }
+
+    if (ngx_http_proxy_v2_init_header_budget(r, &budget) != NGX_OK) {
         return NGX_ERROR;
     }
 
@@ -8449,45 +8468,64 @@ ngx_http_proxy_v2_create_stream(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
+    u = r->upstream;
+    p = u->pipe;
+    sess->ref_count++;
+
+    stream->request = r;
+    stream->header_budget = budget;
+
     rc = ngx_http_proxy_v2_reserve_reset(sess, &stream->reset);
     if (rc != NGX_OK) {
-        return rc;
+        goto failed;
     }
 
-    if (ngx_http_proxy_v2_init_input(r, stream) != NGX_OK) {
-        stream->reset->reserved = 0;
-        ngx_http_proxy_v2_release_reset(sess, stream->reset);
-        return NGX_ERROR;
+    rc = ngx_http_proxy_v2_init_input(r, stream);
+    p = u->pipe;
+
+    if (rc != NGX_OK) {
+        ngx_http_proxy_v2_pipe_cancel(p);
+        goto failed;
     }
+
+    if (sess->nstreams
+        || ngx_http_proxy_v2_stream_capacity(sess, 1) != NGX_OK)
+    {
+        ngx_http_proxy_v2_pipe_cancel(p);
+        rc = NGX_BUSY;
+        goto failed;
+    }
+
+    /* All remaining work is infallible; transfer the preparation reference. */
 
     stream->session = sess;
-    stream->request = r;
     stream->id = sess->last_stream_id ? sess->last_stream_id + 2 : 1;
-    stream->header_budget = budget;
     stream->send_window = sess->init_window;
-    stream->read_remaining = r->upstream->conf->read_timeout;
+    stream->read_remaining = u->conf->read_timeout;
 
     stream->node.key = stream->id;
     ngx_rbtree_insert(&sess->streams, &stream->node);
     sess->nstreams++;
-    sess->ref_count++;
 
     sess->last_stream_id = stream->id;
+
     peer->stream = stream;
 
     ngx_http_proxy_v2_init_stream_connection(stream);
 
-    c = sess->connection;
-
-    if (c->read->timer_set) {
-        ngx_del_timer(c->read);
-    }
-
-    if (c->write->timer_set) {
-        ngx_del_timer(c->write);
-    }
-
     return NGX_OK;
+
+failed:
+
+    if (stream->reset) {
+        stream->reset->reserved = 0;
+        ngx_http_proxy_v2_release_reset(sess, stream->reset);
+        stream->reset = NULL;
+    }
+
+    ngx_http_proxy_v2_release_session(sess);
+
+    return rc;
 }
 
 
