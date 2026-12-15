@@ -163,6 +163,7 @@ typedef struct {
     ngx_event_t                                output_timer;
     ngx_event_t                                control_timer;
     ngx_event_t                                read;
+    ngx_event_t                                next_read;
     ngx_event_t                                idle_timer;
     ngx_msec_t                                 output_deadline;
     ngx_msec_t                                 startup_deadline;
@@ -689,6 +690,7 @@ static void ngx_http_proxy_v2_update_control_timer(
 static void ngx_http_proxy_v2_control_timeout(ngx_event_t *ev);
 static void ngx_http_proxy_v2_post_read(ngx_http_proxy_v2_session_t *sess);
 static void ngx_http_proxy_v2_read_handler(ngx_event_t *ev);
+static void ngx_http_proxy_v2_next_read_handler(ngx_event_t *ev);
 static void ngx_http_proxy_v2_update_read_timers(
     ngx_http_proxy_v2_session_t *sess);
 
@@ -8256,7 +8258,12 @@ static void
 ngx_http_proxy_v2_post_read(ngx_http_proxy_v2_session_t *sess)
 {
     if (!sess->closing && !sess->input_blocked) {
-        ngx_post_event(&sess->read, &ngx_posted_next_events);
+        if (sess->input_yield) {
+            ngx_post_event(&sess->next_read, &ngx_posted_next_events);
+
+        } else {
+            ngx_post_event(&sess->read, &ngx_posted_events);
+        }
     }
 }
 
@@ -8271,6 +8278,8 @@ ngx_http_proxy_v2_check_input_budget(ngx_http_proxy_v2_session_t *sess)
         ngx_http_proxy_v2_post_read(sess);
         return NGX_AGAIN;
     }
+
+    /* Charge parser steps and owner redispatches, including no-progress work. */
 
     sess->parse_count++;
     return NGX_OK;
@@ -8304,6 +8313,10 @@ ngx_http_proxy_v2_read_session(ngx_http_proxy_v2_session_t *sess,
     }
 
     if (sess->input_stream_id) {
+        if (ngx_http_proxy_v2_check_input_budget(sess) != NGX_OK) {
+            return NGX_AGAIN;
+        }
+
         *stream = ngx_http_proxy_v2_find_stream(sess, sess->input_stream_id);
         return NGX_DECLINED;
     }
@@ -8844,6 +8857,26 @@ ngx_http_proxy_v2_handle_session_read(ngx_http_proxy_v2_session_t *sess,
 
 
 static void
+ngx_http_proxy_v2_next_read_handler(ngx_event_t *ev)
+{
+    ngx_http_proxy_v2_session_t  *sess = ev->data;
+
+    if (sess->closing) {
+        return;
+    }
+
+    /* Only this next-turn event replenishes the shared input budget. */
+
+    sess->input_yield = 0;
+    sess->input_frames = 0;
+    sess->parse_count = 0;
+    sess->input_bytes = 0;
+
+    ngx_http_proxy_v2_post_read(sess);
+}
+
+
+static void
 ngx_http_proxy_v2_read_handler(ngx_event_t *ev)
 {
     ngx_http_proxy_v2_session_t  *sess = ev->data;
@@ -8861,13 +8894,6 @@ ngx_http_proxy_v2_read_handler(ngx_event_t *ev)
     }
 
     sess->ref_count++;
-
-    /* Only this next-turn continuation replenishes the shared input budget. */
-
-    sess->input_yield = 0;
-    sess->input_frames = 0;
-    sess->parse_count = 0;
-    sess->input_bytes = 0;
 
     rc = ngx_http_proxy_v2_read_session(sess, &stream);
 
@@ -10027,6 +10053,10 @@ ngx_http_proxy_v2_create_session(ngx_http_request_t *r)
     sess->read.data = sess;
     sess->read.log = &sess->log;
 
+    sess->next_read.handler = ngx_http_proxy_v2_next_read_handler;
+    sess->next_read.data = sess;
+    sess->next_read.log = &sess->log;
+
     sess->output_timer.handler = ngx_http_proxy_v2_output_timeout;
     sess->output_timer.data = sess;
     sess->output_timer.log = &sess->log;
@@ -10343,6 +10373,10 @@ ngx_http_proxy_v2_close_connection(ngx_connection_t *c)
 
     if (sess->read.posted) {
         ngx_delete_posted_event(&sess->read);
+    }
+
+    if (sess->next_read.posted) {
+        ngx_delete_posted_event(&sess->next_read);
     }
 
     if (sess->write.posted) {
