@@ -387,6 +387,8 @@ struct ngx_http_upstream_s {
     ngx_int_t                      (*init_connection)(ngx_http_request_t *r);
     ngx_int_t                      (*match_cached)(ngx_http_upstream_t *u,
                                         ngx_connection_t *c);
+    void                           (*write_timer)(ngx_http_request_t *r);
+    void                           (*read_timer)(ngx_http_request_t *r);
     ngx_int_t                      (*process_header)(ngx_http_request_t *r);
     void                           (*abort_request)(ngx_http_request_t *r);
     void                           (*finalize_request)(ngx_http_request_t *r,
