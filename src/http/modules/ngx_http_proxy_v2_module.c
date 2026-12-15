@@ -170,6 +170,10 @@ typedef struct {
     ngx_uint_t                                 nactive;
     ngx_uint_t                                 max_streams;
 
+#if (NGX_HTTP_SSL)
+    ngx_str_t                                  ssl_name;  /* completed-handshake lookup */
+#endif
+
     ngx_http_proxy_v2_state_e                  state;
     ngx_uint_t                                 frame_state;
     size_t                                     rest;
@@ -656,9 +660,13 @@ static ngx_http_proxy_v2_stream_t *ngx_http_proxy_v2_find_stream(
     ngx_http_proxy_v2_session_t *sess, ngx_uint_t id);
 static ngx_rbtree_key_t ngx_http_proxy_v2_session_key(ngx_http_upstream_t *u);
 static ngx_http_proxy_v2_session_t *
-    ngx_http_proxy_v2_find_session(ngx_http_upstream_t *u);
+    ngx_http_proxy_v2_find_session(ngx_http_upstream_t *u,
+    ngx_connection_t *completed);
 static ngx_int_t ngx_http_proxy_v2_match_session(
     ngx_http_proxy_v2_session_t *sess, ngx_http_upstream_t *u);
+static ngx_int_t ngx_http_proxy_v2_match_completed(
+    ngx_http_proxy_v2_session_t *sess, ngx_http_upstream_t *u,
+    ngx_connection_t *completed);
 static ngx_int_t ngx_http_proxy_v2_reusable_session(
     ngx_http_proxy_v2_session_t *sess, ngx_uint_t reserved);
 static ngx_int_t ngx_http_proxy_v2_stream_capacity(
@@ -8322,13 +8330,52 @@ ngx_http_proxy_v2_init_peer(ngx_http_request_t *r,
 static ngx_int_t
 ngx_http_proxy_v2_init_stream(ngx_http_request_t *r)
 {
-    ngx_http_upstream_t          *u;
-    ngx_http_proxy_v2_peer_t     *peer;
-    ngx_http_proxy_v2_session_t  *sess;
+    ngx_int_t                      rc;
+    ngx_connection_t              *c;
+    ngx_http_upstream_t            *u;
+    ngx_http_proxy_v2_peer_t       *peer;
+    ngx_http_proxy_v2_session_t    *sess;
+    ngx_http_proxy_v2_srv_conf_t   *conf;
 
     u = r->upstream;
     peer = u->peer.data;
     sess = peer->session;
+
+    if (sess == NULL) {
+        /* Another connection may have become reusable while connecting. */
+
+        c = u->peer.connection;
+        sess = ngx_http_proxy_v2_find_session(u, c);
+
+        if (sess) {
+            rc = ngx_http_proxy_v2_create_stream(r, peer, sess, 1);
+            if (rc == NGX_ERROR) {
+                return NGX_ERROR;
+            }
+
+            if (rc == NGX_OK) {
+                ngx_http_proxy_v2_clear_peer_connection(u, c);
+
+                /* Keep the retiring transport charged until actual close. */
+
+                conf = NULL;
+                if (peer->reserved) {
+                    ngx_queue_remove(&peer->queue);
+                    peer->reserved = 0;
+                    conf = peer->conf;
+                }
+
+                ngx_log_debug2(NGX_LOG_DEBUG_HTTP, u->peer.log, 0,
+                               "http2 pool consolidating connection %p into %p",
+                               c, sess->connection);
+
+                ngx_http_proxy_v2_discard_connection(c, conf);
+
+            } else {
+                sess = NULL;
+            }
+        }
+    }
 
     if (sess == NULL) {
         sess = ngx_http_proxy_v2_create_session(r);
@@ -8941,7 +8988,7 @@ ngx_http_proxy_v2_session_key(ngx_http_upstream_t *u)
 
 
 static ngx_http_proxy_v2_session_t *
-ngx_http_proxy_v2_find_session(ngx_http_upstream_t *u)
+ngx_http_proxy_v2_find_session(ngx_http_upstream_t *u, ngx_connection_t *completed)
 {
     ngx_rbtree_key_t              key;
     ngx_rbtree_node_t            *node, *next, *first, *sentinel;
@@ -8973,7 +9020,9 @@ ngx_http_proxy_v2_find_session(ngx_http_upstream_t *u)
         sess = ngx_rbtree_data(node, ngx_http_proxy_v2_session_t, node);
 
         if (sess->closing || (!sess->idle && sess->nstreams == 0)
-            || ngx_http_proxy_v2_match_session(sess, u) != NGX_OK)
+            || ngx_http_proxy_v2_match_session(sess, u) != NGX_OK
+            || ngx_http_proxy_v2_match_completed(sess, u, completed)
+               != NGX_OK)
         {
             continue;
         }
@@ -9040,19 +9089,66 @@ ngx_http_proxy_v2_match_session(ngx_http_proxy_v2_session_t *sess,
     }
 
 #if (NGX_HTTP_SSL)
-    /* A pre-connect lookup cannot authenticate request-dependent TLS names
-     * or client credentials against an existing handshake. */
-    if (u->ssl && (((u->conf->ssl_server_name || u->conf->ssl_verify)
-                    && u->conf->ssl_name && u->conf->ssl_name->lengths)
-                   || (u->conf->ssl_certificate
-                       && u->conf->ssl_certificate->lengths)
-                   || (u->conf->ssl_certificate_key
-                       && u->conf->ssl_certificate_key->lengths)))
+    if (u->ssl != (sess->connection->ssl != NULL)) {
+        return NGX_DECLINED;
+    }
+#endif
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_proxy_v2_match_completed(ngx_http_proxy_v2_session_t *sess,
+    ngx_http_upstream_t *u, ngx_connection_t *completed)
+{
+#if (NGX_HTTP_SSL)
+    ngx_str_t  name;
+
+    if (!u->ssl) {
+        return NGX_OK;
+    }
+
+    /*
+     * Only consolidate handshakes whose identity is known without reevaluating
+     * request selectors.  Dynamic credentials and unscoped TLS resumptions do
+     * not provide that guarantee.  Static credentials share the same conf.
+     */
+
+    if ((u->conf->ssl_certificate && u->conf->ssl_certificate->lengths)
+        || (u->conf->ssl_certificate_key
+            && u->conf->ssl_certificate_key->lengths))
     {
         return NGX_DECLINED;
     }
 
-    if (u->ssl != (sess->connection->ssl != NULL)) {
+    if (completed == NULL) {
+        /* The effective name is available only after transport setup. */
+        if ((u->conf->ssl_server_name || u->conf->ssl_verify)
+            && u->conf->ssl_name && u->conf->ssl_name->lengths)
+        {
+            return NGX_DECLINED;
+        }
+
+        return NGX_OK;
+    }
+
+    if (SSL_session_reused(completed->ssl->connection)
+        || SSL_session_reused(sess->connection->ssl->connection))
+    {
+        return NGX_DECLINED;
+    }
+
+    ngx_str_null(&name);
+
+    if (u->conf->ssl_server_name || u->conf->ssl_verify) {
+        name = u->ssl_name;
+    }
+
+    if (sess->ssl_name.len != name.len
+        || (name.len
+            && ngx_memcmp(sess->ssl_name.data, name.data, name.len) != 0))
+    {
         return NGX_DECLINED;
     }
 #endif
@@ -9226,6 +9322,20 @@ ngx_http_proxy_v2_create_session(ngx_http_request_t *r)
     sess = cln->data;
 
     ngx_memzero(sess, sizeof(ngx_http_proxy_v2_session_t));
+
+#if (NGX_HTTP_SSL)
+    if (u->ssl && (u->conf->ssl_server_name || u->conf->ssl_verify)
+        && u->ssl_name.len)
+    {
+        sess->ssl_name.data = ngx_pnalloc(c->pool, u->ssl_name.len);
+        if (sess->ssl_name.data == NULL) {
+            return NULL;
+        }
+
+        sess->ssl_name.len = u->ssl_name.len;
+        ngx_memcpy(sess->ssl_name.data, u->ssl_name.data, u->ssl_name.len);
+    }
+#endif
 
     if (u->upstream && u->upstream->srv_conf) {
         sess->srv_conf = ngx_http_conf_upstream_srv_conf(u->upstream,
@@ -9424,7 +9534,7 @@ ngx_http_proxy_v2_get_peer(ngx_peer_connection_t *pc, void *data)
         }
     }
 
-    sess = ngx_http_proxy_v2_find_session(u);
+    sess = ngx_http_proxy_v2_find_session(u, NULL);
     if (sess) {
         rc = ngx_http_proxy_v2_create_stream(peer->request, peer, sess, 1);
         if (rc == NGX_OK) {
