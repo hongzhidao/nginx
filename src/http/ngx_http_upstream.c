@@ -52,6 +52,11 @@ static void ngx_http_upstream_send_request_handler(ngx_http_request_t *r,
 static void ngx_http_upstream_read_request_handler(ngx_http_request_t *r);
 static void ngx_http_upstream_process_header(ngx_http_request_t *r,
     ngx_http_upstream_t *u);
+static ngx_int_t ngx_http_upstream_read_header(ngx_http_request_t *r,
+    ngx_http_upstream_t *u);
+static ngx_int_t ngx_http_upstream_init_header_buffer(ngx_http_request_t *r,
+    ngx_http_upstream_t *u);
+static ngx_int_t ngx_http_upstream_recv_header(ngx_http_upstream_t *u);
 static ngx_int_t ngx_http_upstream_process_early_hints(ngx_http_request_t *r,
     ngx_http_upstream_t *u);
 static void ngx_http_upstream_early_hints_writer(ngx_http_request_t *r);
@@ -2486,7 +2491,6 @@ ngx_http_upstream_read_request_handler(ngx_http_request_t *r)
 static void
 ngx_http_upstream_process_header(ngx_http_request_t *r, ngx_http_upstream_t *u)
 {
-    ssize_t            n;
     ngx_int_t          rc;
     ngx_connection_t  *c;
 
@@ -2507,132 +2511,25 @@ ngx_http_upstream_process_header(ngx_http_request_t *r, ngx_http_upstream_t *u)
         return;
     }
 
-    if (u->buffer.start == NULL) {
-        u->buffer.start = ngx_palloc(r->pool, u->conf->buffer_size);
-        if (u->buffer.start == NULL) {
-            ngx_http_upstream_finalize_request(r, u,
-                                               NGX_HTTP_INTERNAL_SERVER_ERROR);
-            return;
-        }
+    rc = ngx_http_upstream_read_header(r, u);
 
-        u->buffer.pos = u->buffer.start;
-        u->buffer.last = u->buffer.start;
-        u->buffer.end = u->buffer.start + u->conf->buffer_size;
-        u->buffer.temporary = 1;
-
-        u->buffer.tag = u->output.tag;
-
-        if (ngx_list_init(&u->headers_in.headers, r->pool, 8,
-                          sizeof(ngx_table_elt_t))
-            != NGX_OK)
-        {
-            ngx_http_upstream_finalize_request(r, u,
-                                               NGX_HTTP_INTERNAL_SERVER_ERROR);
-            return;
-        }
-
-        if (ngx_list_init(&u->headers_in.trailers, r->pool, 2,
-                          sizeof(ngx_table_elt_t))
-            != NGX_OK)
-        {
-            ngx_http_upstream_finalize_request(r, u,
-                                               NGX_HTTP_INTERNAL_SERVER_ERROR);
-            return;
-        }
-
-#if (NGX_HTTP_CACHE)
-
-        if (r->cache) {
-            u->buffer.pos += r->cache->header_start;
-            u->buffer.last = u->buffer.pos;
-        }
-#endif
-    }
-
-    if (u->conf->ignore_input) {
-        rc = u->process_header(r);
-        goto done;
-    }
-
-    for ( ;; ) {
-
-        n = c->recv(c, u->buffer.last, u->buffer.end - u->buffer.last);
-
-        if (n == NGX_AGAIN) {
+    if (rc == NGX_AGAIN) {
 #if 0
-            ngx_add_timer(rev, u->read_timeout);
+        ngx_add_timer(rev, u->read_timeout);
 #endif
 
-            if (ngx_handle_read_event(c->read, 0) != NGX_OK) {
-                ngx_http_upstream_finalize_request(r, u,
+        if (ngx_handle_read_event(c->read, 0) != NGX_OK) {
+            ngx_http_upstream_finalize_request(r, u,
                                                NGX_HTTP_INTERNAL_SERVER_ERROR);
-                return;
-            }
-
-            return;
         }
 
-        if (n == 0) {
-            ngx_log_error(NGX_LOG_ERR, c->log, 0,
-                          "upstream prematurely closed connection");
-        }
-
-        if (n == NGX_ERROR || n == 0) {
-            ngx_http_upstream_next(r, u, NGX_HTTP_UPSTREAM_FT_ERROR);
-            return;
-        }
-
-#if (NGX_HTTP_SSL)
-        if (u->ssl && c->ssl == NULL) {
-            ngx_log_error(NGX_LOG_ERR, c->log, 0,
-                          "upstream prematurely sent response");
-            ngx_http_upstream_next(r, u, NGX_HTTP_UPSTREAM_FT_ERROR);
-            return;
-        }
-#endif
-
-        u->state->bytes_received += n;
-
-        u->buffer.last += n;
-
-#if 0
-        u->valid_header_in = 0;
-
-        u->peer.cached = 0;
-#endif
-
-        u->response_received = 1;
-
-again:
-
-        rc = u->process_header(r);
-
-        if (rc == NGX_AGAIN) {
-
-            if (u->buffer.last == u->buffer.end) {
-                ngx_log_error(NGX_LOG_ERR, c->log, 0,
-                              "upstream sent too big header");
-
-                ngx_http_upstream_next(r, u,
-                                       NGX_HTTP_UPSTREAM_FT_INVALID_HEADER);
-                return;
-            }
-
-            continue;
-        }
-
-        if (rc == NGX_HTTP_UPSTREAM_EARLY_HINTS) {
-            rc = ngx_http_upstream_process_early_hints(r, u);
-
-            if (rc == NGX_OK) {
-                goto again;
-            }
-        }
-
-        break;
+        return;
     }
 
-done:
+    if (rc == NGX_ABORT) {
+        ngx_http_upstream_next(r, u, NGX_HTTP_UPSTREAM_FT_ERROR);
+        return;
+    }
 
     if (rc == NGX_HTTP_UPSTREAM_INVALID_HEADER) {
         ngx_http_upstream_next(r, u, NGX_HTTP_UPSTREAM_FT_INVALID_HEADER);
@@ -2676,6 +2573,143 @@ done:
     }
 
     ngx_http_upstream_send_response(r, u);
+}
+
+
+static ngx_int_t
+ngx_http_upstream_read_header(ngx_http_request_t *r, ngx_http_upstream_t *u)
+{
+    ngx_int_t  rc;
+
+    if (u->buffer.start == NULL
+        && ngx_http_upstream_init_header_buffer(r, u) != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    if (u->conf->ignore_input) {
+        return u->process_header(r);
+    }
+
+    for ( ;; ) {
+        rc = ngx_http_upstream_recv_header(u);
+
+        if (rc != NGX_OK) {
+            return rc;
+        }
+
+again:
+
+        rc = u->process_header(r);
+
+        if (rc == NGX_AGAIN) {
+            if (u->buffer.last == u->buffer.end) {
+                ngx_log_error(NGX_LOG_ERR, u->peer.connection->log, 0,
+                              "upstream sent too big header");
+                return NGX_HTTP_UPSTREAM_INVALID_HEADER;
+            }
+
+            continue;
+        }
+
+        if (rc == NGX_HTTP_UPSTREAM_EARLY_HINTS) {
+            rc = ngx_http_upstream_process_early_hints(r, u);
+
+            if (rc == NGX_OK) {
+                goto again;
+            }
+        }
+
+        return rc;
+    }
+}
+
+
+static ngx_int_t
+ngx_http_upstream_init_header_buffer(ngx_http_request_t *r,
+    ngx_http_upstream_t *u)
+{
+    u->buffer.start = ngx_palloc(r->pool, u->conf->buffer_size);
+    if (u->buffer.start == NULL) {
+        return NGX_ERROR;
+    }
+
+    u->buffer.pos = u->buffer.start;
+    u->buffer.last = u->buffer.start;
+    u->buffer.end = u->buffer.start + u->conf->buffer_size;
+    u->buffer.temporary = 1;
+
+    u->buffer.tag = u->output.tag;
+
+    if (ngx_list_init(&u->headers_in.headers, r->pool, 8,
+                      sizeof(ngx_table_elt_t))
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    if (ngx_list_init(&u->headers_in.trailers, r->pool, 2,
+                      sizeof(ngx_table_elt_t))
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+#if (NGX_HTTP_CACHE)
+
+    if (r->cache) {
+        u->buffer.pos += r->cache->header_start;
+        u->buffer.last = u->buffer.pos;
+    }
+#endif
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_upstream_recv_header(ngx_http_upstream_t *u)
+{
+    ssize_t            n;
+    ngx_connection_t  *c;
+
+    c = u->peer.connection;
+    n = c->recv(c, u->buffer.last, u->buffer.end - u->buffer.last);
+
+    if (n == NGX_AGAIN) {
+        return NGX_AGAIN;
+    }
+
+    if (n == 0) {
+        ngx_log_error(NGX_LOG_ERR, c->log, 0,
+                      "upstream prematurely closed connection");
+    }
+
+    if (n == NGX_ERROR || n == 0) {
+        return NGX_ABORT;
+    }
+
+#if (NGX_HTTP_SSL)
+    if (u->ssl && c->ssl == NULL) {
+        ngx_log_error(NGX_LOG_ERR, c->log, 0,
+                      "upstream prematurely sent response");
+        return NGX_ABORT;
+    }
+#endif
+
+    u->state->bytes_received += n;
+
+    u->buffer.last += n;
+
+#if 0
+    u->valid_header_in = 0;
+
+    u->peer.cached = 0;
+#endif
+
+    u->response_received = 1;
+
+    return NGX_OK;
 }
 
 
