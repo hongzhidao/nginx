@@ -51,6 +51,7 @@ typedef struct {
     ngx_chain_writer_ctx_t         writer;
     ngx_connection_t              *writing;     /* owner of a partial write */
     ngx_queue_t                    waiting;
+    ngx_buf_t                     *pending;
 
     size_t                         init_send_window;
     size_t                         init_recv_window;
@@ -142,6 +143,7 @@ static void ngx_http_proxy_v2_ssl_save_session(ngx_connection_t *c);
 #endif
 static ngx_connection_t *ngx_http_proxy_v2_create_stream(ngx_http_request_t *r);
 static void ngx_http_proxy_v2_close_stream(ngx_connection_t *c);
+static ngx_int_t ngx_http_proxy_v2_save_output(ngx_http_proxy_v2_conn_t *h2c);
 static ngx_int_t ngx_http_proxy_v2_cancel(ngx_http_proxy_v2_conn_t *h2c,
     ngx_uint_t sid);
 static void ngx_http_proxy_v2_fail_stream(ngx_http_proxy_v2_stream_t *stream);
@@ -1285,6 +1287,7 @@ static void
 ngx_http_proxy_v2_close_stream(ngx_connection_t *c)
 {
     ngx_uint_t                   sid;
+    ngx_chain_t                 *cl;
     ngx_connection_t            *pc;
     ngx_http_request_t          *r;
     ngx_http_proxy_v2_conn_t    *h2c;
@@ -1303,8 +1306,23 @@ ngx_http_proxy_v2_close_stream(ngx_connection_t *c)
         ngx_queue_remove(&stream->queue);
     }
 
+    while (stream->in) {
+        cl = stream->in;
+        stream->in = cl->next;
+        ngx_free_chain(pc->pool, cl);
+    }
+
     if (h2c->writing == c) {
         h2c->writing = NULL;
+
+        if (h2c->processing && !h2c->failed) {
+            if (ngx_http_proxy_v2_save_output(h2c) != NGX_OK) {
+                ngx_http_proxy_v2_fail_connection(h2c);
+
+            } else {
+                ngx_post_event(pc->write, &ngx_posted_events);
+            }
+        }
     }
 
     if (h2c->processing == 0) {
@@ -1355,6 +1373,109 @@ ngx_http_proxy_v2_close_stream(ngx_connection_t *c)
         /* Resume the reader so it can discard the remaining payload. */
         ngx_post_event(pc->read, &ngx_posted_events);
     }
+}
+
+
+static ngx_int_t
+ngx_http_proxy_v2_save_output(ngx_http_proxy_v2_conn_t *h2c)
+{
+    size_t         size, n;
+    ngx_buf_t     *b, *buf;
+    ngx_pool_t    *pool;
+    ngx_chain_t   *cl, *next;
+    ngx_buf_tag_t  tag;
+
+    /*
+     * A partially sent frame must precede RST_STREAM.  Only the current
+     * writer can have request buffers on the connection.  Preserve its
+     * remaining bytes before the request pool and body file go away.
+     */
+
+    if (h2c->writer.out == NULL) {
+        /* only the SSL buffer remains */
+        return NGX_OK;
+    }
+
+    pool = h2c->connection->pool;
+    size = 0;
+
+    for (cl = h2c->writer.out; cl; cl = cl->next) {
+        size += ngx_buf_size(cl->buf);
+    }
+
+    buf = h2c->pending;
+
+    if (buf == NULL) {
+        buf = ngx_create_temp_buf(pool, size);
+        if (buf == NULL) {
+            return NGX_ERROR;
+        }
+
+        h2c->pending = buf;
+
+    } else if (size > (size_t) (buf->end - buf->start)) {
+        ngx_pfree(pool, buf->start);
+
+        buf->start = ngx_palloc(pool, size);
+        if (buf->start == NULL) {
+            return NGX_ERROR;
+        }
+
+        buf->end = buf->start + size;
+    }
+
+    buf->pos = buf->start;
+    buf->last = buf->start;
+    buf->flush = 1;
+
+    for (cl = h2c->writer.out; cl; cl = cl->next) {
+        b = cl->buf;
+        n = ngx_buf_size(b);
+
+        if (ngx_buf_in_memory(b)) {
+            buf->last = ngx_copy(buf->last, b->pos, n);
+
+        } else {
+            if (ngx_read_file(b->file, buf->last, n, b->file_pos)
+                != (ssize_t) n)
+            {
+                return NGX_ERROR;
+            }
+
+            buf->last += n;
+        }
+    }
+
+    /* Replace the writer chain and release its original shadows. */
+
+    cl = h2c->writer.out;
+    cl->buf = buf;
+    h2c->writer.last = &cl->next;
+
+    for (cl = cl->next; cl; cl = next) {
+        next = cl->next;
+        ngx_free_chain(pool, cl);
+    }
+
+    *h2c->writer.last = NULL;
+    tag = (ngx_buf_tag_t) &ngx_http_proxy_v2_body_output_filter;
+
+    for (cl = h2c->busy; cl; cl = next) {
+        next = cl->next;
+
+        if (cl->buf->tag == tag) {
+            cl->buf->shadow = NULL;
+            cl->next = h2c->free;
+            h2c->free = cl;
+
+        } else {
+            ngx_free_chain(pool, cl);
+        }
+    }
+
+    h2c->busy = NULL;
+
+    return NGX_OK;
 }
 
 
