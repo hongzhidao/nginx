@@ -32,6 +32,9 @@ struct ngx_event_s {
      */
     unsigned         active:1;
 
+    /* driven by posted events and timers only */
+    unsigned         virtual_event:1;
+
     unsigned         disabled:1;
 
     /* the ready event; in aio mode 0 means that no operation can be posted */
