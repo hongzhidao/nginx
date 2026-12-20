@@ -202,7 +202,7 @@ ngx_module_t  ngx_http_proxy_v2_module = {
 
 
 static u_char  ngx_http_proxy_v2_connection_start[] =
-    "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"         /* connection preface */
+    NGX_HTTP_V2_PREFACE
 
     "\x00\x00\x12\x04\x00\x00\x00\x00\x00"     /* settings frame */
     "\x00\x01\x00\x00\x00\x00"                 /* header table size */
@@ -320,8 +320,7 @@ ngx_http_proxy_v2_handler(ngx_http_request_t *r)
 static ngx_int_t
 ngx_http_proxy_v2_create_request(ngx_http_request_t *r)
 {
-    u_char                       *p, *tmp, *key_tmp, *val_tmp, *headers_frame,
-                                 *headers_end;
+    u_char                       *p, *tmp, *key_tmp, *val_tmp, *headers_end;
     size_t                        len, headers_len, tmp_len,
                                   key_len, val_len, uri_len,
                                   loc_len, body_len;
@@ -372,8 +371,7 @@ ngx_http_proxy_v2_create_request(ngx_http_request_t *r)
         ctx->ctx.head = 1;
     }
 
-    len = sizeof(ngx_http_proxy_v2_connection_start) - 1
-          + sizeof(ngx_http_proxy_v2_frame_t);             /* headers frame */
+    len = sizeof(ngx_http_proxy_v2_frame_t);             /* headers frame */
 
     headers_len = 0;
 
@@ -624,14 +622,7 @@ ngx_http_proxy_v2_create_request(ngx_http_request_t *r)
     key_tmp = tmp + tmp_len;
     val_tmp = tmp + 2 * tmp_len;
 
-    /* connection preface */
-
-    b->last = ngx_copy(b->last, ngx_http_proxy_v2_connection_start,
-                       sizeof(ngx_http_proxy_v2_connection_start) - 1);
-
     /* headers frame */
-
-    headers_frame = b->last;
 
     f = (ngx_http_proxy_v2_frame_t *) b->last;
     b->last += sizeof(ngx_http_proxy_v2_frame_t);
@@ -644,7 +635,7 @@ ngx_http_proxy_v2_create_request(ngx_http_request_t *r)
     f->stream_id_0 = 0;
     f->stream_id_1 = 0;
     f->stream_id_2 = 0;
-    f->stream_id_3 = 1;
+    f->stream_id_3 = 0;
 
     if (method.len == 3 && ngx_strncmp(method.data, "GET", 3) == 0) {
         *b->last++ = ngx_http_v2_indexed(NGX_HTTP_V2_METHOD_GET_INDEX);
@@ -884,7 +875,7 @@ ngx_http_proxy_v2_create_request(ngx_http_request_t *r)
 
     /* update headers frame length */
 
-    len = b->last - headers_frame - sizeof(ngx_http_proxy_v2_frame_t);
+    len = b->last - b->start - sizeof(ngx_http_proxy_v2_frame_t);
 
     if (len > NGX_HTTP_V2_DEFAULT_FRAME_SIZE) {
         len = NGX_HTTP_V2_DEFAULT_FRAME_SIZE;
@@ -894,7 +885,7 @@ ngx_http_proxy_v2_create_request(ngx_http_request_t *r)
         next = 0;
     }
 
-    f = (ngx_http_proxy_v2_frame_t *) headers_frame;
+    f = (ngx_http_proxy_v2_frame_t *) b->start;
 
     f->length_0 = (u_char) ((len >> 16) & 0xff);
     f->length_1 = (u_char) ((len >> 8) & 0xff);
@@ -902,7 +893,7 @@ ngx_http_proxy_v2_create_request(ngx_http_request_t *r)
 
     /* create additional continuation frames */
 
-    p = headers_frame;
+    p = b->start;
 
     while (next) {
         p += sizeof(ngx_http_proxy_v2_frame_t) + NGX_HTTP_V2_DEFAULT_FRAME_SIZE;
@@ -929,7 +920,7 @@ ngx_http_proxy_v2_create_request(ngx_http_request_t *r)
         f->stream_id_0 = 0;
         f->stream_id_1 = 0;
         f->stream_id_2 = 0;
-        f->stream_id_3 = 1;
+        f->stream_id_3 = 0;
     }
 
     f->flags |= NGX_HTTP_V2_END_HEADERS_FLAG;
@@ -950,7 +941,7 @@ ngx_http_proxy_v2_create_request(ngx_http_request_t *r)
         u->request_bufs = cl;
 
         if (body == NULL) {
-            f = (ngx_http_proxy_v2_frame_t *) headers_frame;
+            f = (ngx_http_proxy_v2_frame_t *) b->start;
             f->flags |= NGX_HTTP_V2_END_STREAM_FLAG;
         }
 
@@ -1014,7 +1005,7 @@ ngx_http_proxy_v2_create_request(ngx_http_request_t *r)
     } else {
         u->request_bufs = cl;
 
-        f = (ngx_http_proxy_v2_frame_t *) headers_frame;
+        f = (ngx_http_proxy_v2_frame_t *) b->start;
         f->flags |= NGX_HTTP_V2_END_STREAM_FLAG;
 
         b->last_buf = 1;
@@ -1099,40 +1090,45 @@ ngx_http_proxy_v2_body_output_filter(void *data, ngx_chain_t *in)
         ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                        "http proxy output header");
 
-        ctx->header_sent = 1;
-
-        if (ctx->id != 1) {
-            /*
-             * keepalive connection: skip connection preface,
-             * update stream identifiers
-             */
-
-            b = ctx->in->buf;
-            b->pos += sizeof(ngx_http_proxy_v2_connection_start) - 1;
-
-            p = b->pos;
-
-            while (p < b->last) {
-                f = (ngx_http_proxy_v2_frame_t *) p;
-                p += sizeof(ngx_http_proxy_v2_frame_t);
-
-                f->stream_id_0 = (u_char) ((ctx->id >> 24) & 0xff);
-                f->stream_id_1 = (u_char) ((ctx->id >> 16) & 0xff);
-                f->stream_id_2 = (u_char) ((ctx->id >> 8) & 0xff);
-                f->stream_id_3 = (u_char) (ctx->id & 0xff);
-
-                p += (f->length_0 << 16) + (f->length_1 << 8) + f->length_2;
+        if (ctx->id == 1) {
+            cl = ngx_alloc_chain_link(r->pool);
+            if (cl == NULL) {
+                return NGX_ERROR;
             }
+
+            b = ngx_calloc_buf(r->pool);
+            if (b == NULL) {
+                return NGX_ERROR;
+            }
+
+            b->pos = ngx_http_proxy_v2_connection_start;
+            b->last = b->pos + sizeof(ngx_http_proxy_v2_connection_start) - 1;
+            b->memory = 1;
+
+            cl->buf = b;
+            *ll = cl;
+            ll = &cl->next;
         }
 
-        if (ctx->in->buf->last_buf) {
-            ctx->output_closed = 1;
+        /*
+         * Set the stream id in HEADERS and all CONTINUATION frames on each
+         * attempt, since a retry can reuse this buffer on a different stream.
+         */
+
+        b = ctx->in->buf;
+
+        for (p = b->pos; p < b->last; /* void */) {
+            len = ngx_http_v2_parse_length(ngx_http_v2_parse_uint32(p));
+            p = ngx_http_v2_write_sid(p + 5, ctx->id);
+            p += len;
         }
 
         *ll = ctx->in;
         ll = &ctx->in->next;
 
         ctx->in = ctx->in->next;
+        ctx->header_sent = 1;
+        ctx->output_closed = b->last_buf;
     }
 
     if (ctx->out) {
