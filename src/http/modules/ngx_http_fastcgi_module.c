@@ -2451,11 +2451,8 @@ ngx_http_fastcgi_input_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
         }
         p->last_in = &cl->next;
 
-
-        /* STUB */ b->num = buf->num;
-
         ngx_log_debug2(NGX_LOG_DEBUG_EVENT, p->log, 0,
-                       "input buf #%d %p", b->num, b->pos);
+                       "input buf #%d %p", p->num, b->pos);
 
         if (f->pos + f->length <= f->last) {
             f->state = ngx_http_fastcgi_st_padding;

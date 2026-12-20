@@ -2169,7 +2169,7 @@ ngx_http_proxy_copy_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
     b->recycled = 1;
     buf->shadow = b;
 
-    ngx_log_debug1(NGX_LOG_DEBUG_EVENT, p->log, 0, "input buf #%d", b->num);
+    ngx_log_debug1(NGX_LOG_DEBUG_EVENT, p->log, 0, "input buf #%d", p->num);
 
     if (p->in) {
         *p->last_in = cl;
@@ -2308,10 +2308,8 @@ ngx_http_proxy_chunked_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
             }
             p->last_in = &cl->next;
 
-            /* STUB */ b->num = buf->num;
-
             ngx_log_debug2(NGX_LOG_DEBUG_EVENT, p->log, 0,
-                           "input buf #%d %p", b->num, b->pos);
+                           "input buf #%d %p", p->num, b->pos);
 
             if (buf->last - buf->pos >= ctx->chunked.size) {
 
