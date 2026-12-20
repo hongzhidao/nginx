@@ -53,11 +53,10 @@ static void ngx_http_upstream_send_request_handler(ngx_http_request_t *r,
 static void ngx_http_upstream_read_request_handler(ngx_http_request_t *r);
 static void ngx_http_upstream_process_header(ngx_http_request_t *r,
     ngx_http_upstream_t *u);
-static ngx_int_t ngx_http_upstream_read_header(ngx_http_request_t *r,
-    ngx_http_upstream_t *u);
 static ngx_int_t ngx_http_upstream_init_header_buffer(ngx_http_request_t *r,
     ngx_http_upstream_t *u);
-static ngx_int_t ngx_http_upstream_recv_header(ngx_http_upstream_t *u);
+static ngx_int_t ngx_http_upstream_recv_header(ngx_http_upstream_t *u,
+    ngx_recv_chain_pt recv_chain);
 static ngx_int_t ngx_http_upstream_process_early_hints(ngx_http_request_t *r,
     ngx_http_upstream_t *u);
 static void ngx_http_upstream_early_hints_writer(ngx_http_request_t *r);
@@ -1777,6 +1776,7 @@ ngx_http_upstream_init_output(ngx_http_request_t *r, ngx_http_upstream_t *u,
     u->request_body_sent = 0;
     u->request_body_blocked = 0;
     u->response_received = 0;
+    u->header_result = NGX_AGAIN;
 
     return NGX_OK;
 }
@@ -2569,7 +2569,11 @@ ngx_http_upstream_process_header(ngx_http_request_t *r, ngx_http_upstream_t *u)
         return;
     }
 
-    rc = ngx_http_upstream_read_header(r, u);
+    rc = u->header_result;
+
+    if (rc == NGX_AGAIN) {
+        rc = ngx_http_upstream_read_header(r, u, NULL);
+    }
 
     if (rc == NGX_AGAIN) {
 #if 0
@@ -2634,8 +2638,9 @@ ngx_http_upstream_process_header(ngx_http_request_t *r, ngx_http_upstream_t *u)
 }
 
 
-static ngx_int_t
-ngx_http_upstream_read_header(ngx_http_request_t *r, ngx_http_upstream_t *u)
+ngx_int_t
+ngx_http_upstream_read_header(ngx_http_request_t *r, ngx_http_upstream_t *u,
+    ngx_recv_chain_pt recv_chain)
 {
     ngx_int_t  rc;
 
@@ -2650,7 +2655,7 @@ ngx_http_upstream_read_header(ngx_http_request_t *r, ngx_http_upstream_t *u)
     }
 
     for ( ;; ) {
-        rc = ngx_http_upstream_recv_header(u);
+        rc = ngx_http_upstream_recv_header(u, recv_chain);
 
         if (rc != NGX_OK) {
             return rc;
@@ -2726,13 +2731,23 @@ ngx_http_upstream_init_header_buffer(ngx_http_request_t *r,
 
 
 static ngx_int_t
-ngx_http_upstream_recv_header(ngx_http_upstream_t *u)
+ngx_http_upstream_recv_header(ngx_http_upstream_t *u,
+    ngx_recv_chain_pt recv_chain)
 {
     ssize_t            n;
+    ngx_chain_t        cl;
     ngx_connection_t  *c;
 
     c = u->connection;
-    n = c->recv(c, u->buffer.last, u->buffer.end - u->buffer.last);
+
+    if (recv_chain) {
+        cl.buf = &u->buffer;
+        cl.next = NULL;
+        n = recv_chain(c, &cl, 0);
+
+    } else {
+        n = c->recv(c, u->buffer.last, u->buffer.end - u->buffer.last);
+    }
 
     if (n == NGX_AGAIN) {
         return NGX_AGAIN;

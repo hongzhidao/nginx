@@ -16,7 +16,6 @@
 #define ngx_event_pipe_buf_refs(b)  (b)->num
 
 
-static ngx_int_t ngx_event_pipe_read_upstream(ngx_event_pipe_t *p);
 static ngx_int_t ngx_event_pipe_get_bufs(ngx_event_pipe_t *p,
     ngx_chain_t **out);
 static ngx_int_t ngx_event_pipe_process_bufs(ngx_event_pipe_t *p,
@@ -40,6 +39,10 @@ ngx_event_pipe(ngx_event_pipe_t *p, ngx_int_t do_write)
     ngx_uint_t    flags;
     ngx_event_t  *rev, *wev;
 
+    if (p->upstream && p->upstream->error) {
+        return NGX_ABORT;
+    }
+
     for ( ;; ) {
         if (do_write) {
             p->log->action = "sending to client";
@@ -55,12 +58,12 @@ ngx_event_pipe(ngx_event_pipe_t *p, ngx_int_t do_write)
             }
         }
 
-        p->read = 0;
-        p->upstream_blocked = 0;
-
         p->log->action = "reading upstream";
 
-        if (ngx_event_pipe_read_upstream(p) == NGX_ABORT) {
+        if (p->upstream
+            && ngx_event_pipe_read_upstream(p, p->upstream->recv_chain)
+               == NGX_ABORT)
+        {
             return NGX_ABORT;
         }
 
@@ -68,6 +71,8 @@ ngx_event_pipe(ngx_event_pipe_t *p, ngx_int_t do_write)
             break;
         }
 
+        p->read = 0;
+        p->upstream_blocked = 0;
         do_write = 1;
     }
 
@@ -114,8 +119,8 @@ ngx_event_pipe(ngx_event_pipe_t *p, ngx_int_t do_write)
 }
 
 
-static ngx_int_t
-ngx_event_pipe_read_upstream(ngx_event_pipe_t *p)
+ngx_int_t
+ngx_event_pipe_read_upstream(ngx_event_pipe_t *p, ngx_recv_chain_pt recv_chain)
 {
     off_t         limit;
     ssize_t       n;
@@ -123,9 +128,7 @@ ngx_event_pipe_read_upstream(ngx_event_pipe_t *p)
     ngx_msec_t    delay;
     ngx_chain_t  *chain, *cl;
 
-    if (p->upstream_eof || p->upstream_error || p->upstream_done
-        || p->upstream == NULL)
-    {
+    if (p->upstream_eof || p->upstream_error || p->upstream_done) {
         return NGX_OK;
     }
 
@@ -247,7 +250,7 @@ ngx_event_pipe_read_upstream(ngx_event_pipe_t *p)
                 return rc;
             }
 
-            n = p->upstream->recv_chain(p->upstream, chain, limit);
+            n = recv_chain(p->upstream, chain, limit);
 
             ngx_log_debug1(NGX_LOG_DEBUG_EVENT, p->log, 0,
                            "pipe recv chain: %z", n);

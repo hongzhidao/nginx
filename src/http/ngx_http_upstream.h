@@ -368,6 +368,7 @@ struct ngx_http_upstream_s {
     ngx_buf_t                        from_client;
 
     ngx_buf_t                        buffer;
+    ngx_int_t                        header_result;
     off_t                            length;
     off_t                            early_hints_length;
 
@@ -446,6 +447,8 @@ typedef struct {
 
 ngx_int_t ngx_http_upstream_create(ngx_http_request_t *r);
 void ngx_http_upstream_init(ngx_http_request_t *r);
+ngx_int_t ngx_http_upstream_read_header(ngx_http_request_t *r,
+    ngx_http_upstream_t *u, ngx_recv_chain_pt recv_chain);
 ngx_int_t ngx_http_upstream_non_buffered_filter_init(void *data);
 ngx_int_t ngx_http_upstream_non_buffered_filter(void *data, ssize_t bytes);
 ngx_http_upstream_srv_conf_t *ngx_http_upstream_add(ngx_conf_t *cf,
