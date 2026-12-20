@@ -37,6 +37,7 @@ typedef struct {
 
 typedef struct {
     ngx_connection_t              *connection;
+    ngx_log_t                      log;
 
     ngx_rbtree_t                   streams;
     ngx_rbtree_node_t              sentinel;
@@ -131,8 +132,18 @@ typedef struct {
 
 static ngx_int_t ngx_http_proxy_v2_create_request(ngx_http_request_t *r);
 static ngx_int_t ngx_http_proxy_v2_reinit_request(ngx_http_request_t *r);
+static ngx_http_proxy_v2_conn_t *ngx_http_proxy_v2_init_connection(
+    ngx_http_request_t *r);
+static void ngx_http_proxy_v2_set_log(ngx_connection_t *c, ngx_log_t *log);
+static u_char *ngx_http_proxy_v2_log_error(ngx_log_t *log, u_char *buf,
+    size_t len);
+#if (NGX_HTTP_SSL)
+static void ngx_http_proxy_v2_ssl_save_session(ngx_connection_t *c);
+#endif
 static ngx_connection_t *ngx_http_proxy_v2_create_stream(ngx_http_request_t *r);
 static void ngx_http_proxy_v2_close_stream(ngx_connection_t *c);
+static ngx_int_t ngx_http_proxy_v2_cancel(ngx_http_proxy_v2_conn_t *h2c,
+    ngx_uint_t sid);
 static void ngx_http_proxy_v2_fail_stream(ngx_http_proxy_v2_stream_t *stream);
 static void ngx_http_proxy_v2_fail_connection(ngx_http_proxy_v2_conn_t *h2c);
 static void ngx_http_proxy_v2_read_handler(ngx_event_t *rev);
@@ -227,7 +238,7 @@ static u_char *ngx_http_proxy_v2_queue_control_frame(
     ngx_uint_t sid, size_t len);
 static ngx_chain_t *ngx_http_proxy_v2_get_buf(ngx_http_proxy_v2_conn_t *h2c);
 static ngx_http_proxy_v2_conn_t *
-    ngx_http_proxy_v2_get_connection(ngx_http_request_t *r);
+    ngx_http_proxy_v2_get_connection(ngx_peer_connection_t *peer);
 static void ngx_http_proxy_v2_cleanup(void *data);
 
 static void ngx_http_proxy_v2_abort_request(ngx_http_request_t *r);
@@ -1089,23 +1100,18 @@ ngx_http_proxy_v2_reinit_request(ngx_http_request_t *r)
 }
 
 
-static ngx_connection_t *
-ngx_http_proxy_v2_create_stream(ngx_http_request_t *r)
+static ngx_http_proxy_v2_conn_t *
+ngx_http_proxy_v2_init_connection(ngx_http_request_t *r)
 {
-    size_t                       window;
-    ngx_buf_t                   *b;
-    ngx_connection_t            *c, *pc;
-    ngx_http_core_loc_conf_t    *clcf;
-    ngx_http_proxy_v2_conn_t    *h2c;
-    ngx_http_proxy_v2_stream_t  *stream;
+    size_t                     window;
+    ngx_buf_t                 *b;
+    ngx_connection_t          *pc;
+    ngx_http_upstream_t       *u;
+    ngx_http_core_loc_conf_t  *clcf;
+    ngx_http_proxy_v2_conn_t  *h2c;
 
-    stream = ngx_pcalloc(r->pool, sizeof(ngx_http_proxy_v2_stream_t));
-    if (stream == NULL) {
-        return NULL;
-    }
-
-    pc = r->upstream->peer.connection;
-    c = &stream->connection;
+    u = r->upstream;
+    pc = u->peer.connection;
 
     /* A delayed WINDOW_UPDATE can stall every stream on the connection. */
 
@@ -1115,7 +1121,7 @@ ngx_http_proxy_v2_create_stream(ngx_http_request_t *r)
         return NULL;
     }
 
-    h2c = ngx_http_proxy_v2_get_connection(r);
+    h2c = ngx_http_proxy_v2_get_connection(&u->peer);
     if (h2c == NULL) {
         return NULL;
     }
@@ -1126,15 +1132,13 @@ ngx_http_proxy_v2_create_stream(ngx_http_request_t *r)
      * Queue any change before the next HEADERS, with no streams open.
      */
 
-    if (h2c->processing == 0) {
-        window = ngx_event_pipe_read_capacity(r->upstream->pipe, NULL,
-                                              NGX_HTTP_V2_MAX_WINDOW);
+    window = ngx_event_pipe_read_capacity(u->pipe, NULL,
+                                          NGX_HTTP_V2_MAX_WINDOW);
 
-        if (window != h2c->init_recv_window
-            && ngx_http_proxy_v2_send_settings(h2c, window) != NGX_OK)
-        {
-            return NULL;
-        }
+    if (window != h2c->init_recv_window
+        && ngx_http_proxy_v2_send_settings(h2c, window) != NGX_OK)
+    {
+        return NULL;
     }
 
     /* Read ahead across streams independently of the header buffer size. */
@@ -1151,6 +1155,96 @@ ngx_http_proxy_v2_create_stream(ngx_http_request_t *r)
         b->last = b->start;
         b->end = b->start + NGX_HTTP_PROXY_V2_READ_BUFFER_SIZE;
         b->temporary = 1;
+    }
+
+    /* Keep the socket log independent of any one request. */
+
+    h2c->log = *pc->log;
+    h2c->log.connection = pc->number;
+    h2c->log.handler = ngx_http_proxy_v2_log_error;
+    h2c->log.data = &pc->addr_text;
+    h2c->log.action = NULL;
+
+    ngx_http_proxy_v2_set_log(pc, &h2c->log);
+
+    pc->data = h2c;
+    pc->read->handler = ngx_http_proxy_v2_read_handler;
+    pc->write->handler = ngx_http_proxy_v2_write_handler;
+
+#if (NGX_HTTP_SSL)
+    if (pc->ssl && u->conf->ssl_session_reuse) {
+        pc->ssl->save_session = ngx_http_proxy_v2_ssl_save_session;
+    }
+#endif
+
+    if (pc->read->ready) {
+        ngx_post_event(pc->read, &ngx_posted_events);
+    }
+
+    return h2c;
+}
+
+
+static void
+ngx_http_proxy_v2_set_log(ngx_connection_t *c, ngx_log_t *log)
+{
+    c->log = log;
+    c->pool->log = log;
+    c->read->log = log;
+    c->write->log = log;
+}
+
+
+static u_char *
+ngx_http_proxy_v2_log_error(ngx_log_t *log, u_char *buf, size_t len)
+{
+    return ngx_snprintf(buf, len, ", upstream: \"%V\"", log->data);
+}
+
+
+#if (NGX_HTTP_SSL)
+
+static void
+ngx_http_proxy_v2_ssl_save_session(ngx_connection_t *c)
+{
+    ngx_http_request_t          *r;
+    ngx_http_upstream_t         *u;
+    ngx_http_proxy_v2_conn_t    *h2c;
+    ngx_http_proxy_v2_stream_t  *s;
+
+    /* A post-handshake ticket can use any live stream's peer. */
+
+    h2c = c->data;
+    s = ngx_rbtree_data(h2c->streams.root, ngx_http_proxy_v2_stream_t, node);
+    r = s->connection.data;
+    u = r->upstream;
+
+    ngx_http_set_log_request(r->connection->log, r);
+
+    u->peer.save_session(&u->peer, u->peer.data);
+}
+
+#endif
+
+
+static ngx_connection_t *
+ngx_http_proxy_v2_create_stream(ngx_http_request_t *r)
+{
+    ngx_connection_t            *c, *pc;
+    ngx_http_proxy_v2_conn_t    *h2c;
+    ngx_http_proxy_v2_stream_t  *stream;
+
+    stream = ngx_pcalloc(r->pool, sizeof(ngx_http_proxy_v2_stream_t));
+    if (stream == NULL) {
+        return NULL;
+    }
+
+    pc = r->upstream->peer.connection;
+    c = &stream->connection;
+
+    h2c = ngx_http_proxy_v2_init_connection(r);
+    if (h2c == NULL) {
+        return NULL;
     }
 
     stream->h2c = h2c;
@@ -1183,13 +1277,6 @@ ngx_http_proxy_v2_create_stream(ngx_http_request_t *r)
     c->write->ready = pc->write->ready;
     c->write->write = 1;
 
-    pc->read->handler = ngx_http_proxy_v2_read_handler;
-    pc->write->handler = ngx_http_proxy_v2_write_handler;
-
-    if (pc->read->ready) {
-        ngx_post_event(pc->read, &ngx_posted_events);
-    }
-
     return c;
 }
 
@@ -1197,12 +1284,17 @@ ngx_http_proxy_v2_create_stream(ngx_http_request_t *r)
 static void
 ngx_http_proxy_v2_close_stream(ngx_connection_t *c)
 {
+    ngx_uint_t                   sid;
+    ngx_connection_t            *pc;
     ngx_http_request_t          *r;
     ngx_http_proxy_v2_conn_t    *h2c;
     ngx_http_proxy_v2_stream_t  *stream;
 
     stream = (ngx_http_proxy_v2_stream_t *) c;
+    sid = stream->node.key;
     h2c = stream->h2c;
+    pc = h2c->connection;
+    r = c->data;
 
     ngx_rbtree_delete(&h2c->streams, &stream->node);
     h2c->processing--;
@@ -1216,21 +1308,73 @@ ngx_http_proxy_v2_close_stream(ngx_connection_t *c)
     }
 
     if (h2c->processing == 0) {
-        r = c->data;
+        /* Upstream destroys the connection pool before closing the socket. */
+
+        ngx_http_proxy_v2_set_log(pc, c->log);
+
+#if (NGX_HTTP_SSL)
+        if (pc->ssl) {
+            pc->ssl->save_session = NULL;
+        }
+#endif
 
         if (stream->done && stream->output_closed
             && !c->error && !h2c->goaway && !h2c->failed
+            && h2c->max_streams && h2c->next_stream_id <= NGX_HTTP_V2_MAX_WINDOW
             && h2c->parser.state == ngx_http_proxy_v2_st_start
             && !h2c->parser.continuation && h2c->buffer.pos == h2c->buffer.last
             && !h2c->out && !ngx_http_proxy_v2_write_pending(h2c))
         {
-            if (ngx_pfree(h2c->connection->pool, h2c->buffer.start) == NGX_OK) {
+            if (ngx_pfree(pc->pool, h2c->buffer.start) == NGX_OK) {
                 ngx_memzero(&h2c->buffer, sizeof(ngx_buf_t));
             }
 
             r->upstream->keepalive = 1;
         }
+
+        return;
     }
+
+    if (h2c->failed) {
+        return;
+    }
+
+    if (stream->header_sent && !stream->rst
+        && (!stream->done || !stream->output_closed)
+        && (!h2c->goaway || sid <= h2c->last_stream_id))
+    {
+        if (ngx_http_proxy_v2_cancel(h2c, sid) != NGX_OK) {
+            ngx_http_proxy_v2_fail_connection(h2c);
+            return;
+        }
+    }
+
+    if (h2c->parser.stream_id == sid
+        && h2c->parser.state != ngx_http_proxy_v2_st_start)
+    {
+        /* Resume the reader so it can discard the remaining payload. */
+        ngx_post_event(pc->read, &ngx_posted_events);
+    }
+}
+
+
+static ngx_int_t
+ngx_http_proxy_v2_cancel(ngx_http_proxy_v2_conn_t *h2c, ngx_uint_t sid)
+{
+    u_char  *p;
+
+    p = ngx_http_proxy_v2_queue_control_frame(h2c,
+                                              NGX_HTTP_V2_RST_STREAM_FRAME,
+                                              NGX_HTTP_V2_NO_FLAG, sid, 4);
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+
+    (void) ngx_http_v2_write_uint32(p, 8);  /* CANCEL */
+
+    ngx_post_event(h2c->connection->write, &ngx_posted_events);
+
+    return NGX_OK;
 }
 
 
@@ -1285,16 +1429,12 @@ ngx_http_proxy_v2_fail_connection(ngx_http_proxy_v2_conn_t *h2c)
 static void
 ngx_http_proxy_v2_read_handler(ngx_event_t *rev)
 {
-    ngx_int_t                    rc;
-    ngx_connection_t            *pc;
-    ngx_http_request_t          *r;
-    ngx_http_proxy_v2_conn_t    *h2c;
-    ngx_http_proxy_v2_stream_t  *stream;
+    ngx_int_t                  rc;
+    ngx_connection_t          *pc;
+    ngx_http_proxy_v2_conn_t  *h2c;
 
     pc = rev->data;
-    r = pc->data;
-    stream = (ngx_http_proxy_v2_stream_t *) r->upstream->connection;
-    h2c = stream->h2c;
+    h2c = pc->data;
 
     if (h2c->failed) {
         return;
@@ -1708,15 +1848,11 @@ ngx_http_proxy_v2_read_stream(ngx_http_proxy_v2_stream_t *s)
 static void
 ngx_http_proxy_v2_write_handler(ngx_event_t *wev)
 {
-    ngx_connection_t            *c, *pc;
-    ngx_http_request_t          *r;
-    ngx_http_proxy_v2_conn_t    *h2c;
-    ngx_http_proxy_v2_stream_t  *stream;
+    ngx_connection_t          *c, *pc;
+    ngx_http_proxy_v2_conn_t  *h2c;
 
     pc = wev->data;
-    r = pc->data;
-    stream = (ngx_http_proxy_v2_stream_t *) r->upstream->connection;
-    h2c = stream->h2c;
+    h2c = pc->data;
 
     if (h2c->failed) {
         return;
@@ -4189,21 +4325,15 @@ ngx_http_proxy_v2_get_buf(ngx_http_proxy_v2_conn_t *h2c)
 
 
 static ngx_http_proxy_v2_conn_t *
-ngx_http_proxy_v2_get_connection(ngx_http_request_t *r)
+ngx_http_proxy_v2_get_connection(ngx_peer_connection_t *peer)
 {
     ngx_connection_t          *c;
     ngx_pool_cleanup_t        *cln;
     ngx_http_proxy_v2_conn_t  *h2c;
 
-    c = r->upstream->peer.connection;
+    c = peer->connection;
 
-    if (r->upstream->peer.cached) {
-
-        /*
-         * for cached connections, connection data can be found
-         * in the cleanup handler
-         */
-
+    if (peer->cached) {
         for (cln = c->pool->cleanup; cln; cln = cln->next) {
             if (cln->handler == ngx_http_proxy_v2_cleanup) {
                 return cln->data;
@@ -4213,6 +4343,14 @@ ngx_http_proxy_v2_get_connection(ngx_http_request_t *r)
         ngx_log_error(NGX_LOG_ERR, c->log, 0,
                       "no connection data found for "
                       "keepalive http2 connection");
+        return NULL;
+    }
+
+    /* The peer name may be allocated from the request pool. */
+
+    c->addr_text.len = peer->name->len;
+    c->addr_text.data = ngx_pstrdup(c->pool, peer->name);
+    if (c->addr_text.data == NULL) {
         return NULL;
     }
 
