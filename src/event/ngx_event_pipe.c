@@ -12,10 +12,16 @@
 
 
 static ngx_int_t ngx_event_pipe_read_upstream(ngx_event_pipe_t *p);
+static ngx_int_t ngx_event_pipe_get_bufs(ngx_event_pipe_t *p,
+    ngx_chain_t **out);
+static ngx_int_t ngx_event_pipe_process_bufs(ngx_event_pipe_t *p,
+    ngx_chain_t *chain, ssize_t n);
+static ngx_int_t ngx_event_pipe_filter_buf(ngx_event_pipe_t *p, ngx_buf_t *b);
 static ngx_int_t ngx_event_pipe_write_to_downstream(ngx_event_pipe_t *p);
 
 static ngx_int_t ngx_event_pipe_write_chain_to_temp_file(ngx_event_pipe_t *p);
 static ngx_inline void ngx_event_pipe_remove_shadow_links(ngx_buf_t *buf);
+static ngx_int_t ngx_event_pipe_recycle_buf(ngx_event_pipe_t *p, ngx_buf_t *b);
 static ngx_int_t ngx_event_pipe_drain_chains(ngx_event_pipe_t *p);
 
 
@@ -104,11 +110,10 @@ static ngx_int_t
 ngx_event_pipe_read_upstream(ngx_event_pipe_t *p)
 {
     off_t         limit;
-    ssize_t       n, size;
+    ssize_t       n;
     ngx_int_t     rc;
-    ngx_buf_t    *b;
     ngx_msec_t    delay;
-    ngx_chain_t  *chain, *cl, *ln;
+    ngx_chain_t  *chain, *cl;
 
     if (p->upstream_eof || p->upstream_error || p->upstream_done
         || p->upstream == NULL)
@@ -221,83 +226,13 @@ ngx_event_pipe_read_upstream(ngx_event_pipe_t *p)
                 limit = 0;
             }
 
-            if (p->free_raw_bufs) {
-
-                /* use the free bufs if they exist */
-
-                chain = p->free_raw_bufs;
-                p->free_raw_bufs = NULL;
-
-            } else if (p->allocated < p->bufs.num) {
-
-                /* allocate a new buf if it's still allowed */
-
-                b = ngx_create_temp_buf(p->pool, p->bufs.size);
-                if (b == NULL) {
-                    return NGX_ABORT;
-                }
-
-                p->allocated++;
-
-                chain = ngx_alloc_chain_link(p->pool);
-                if (chain == NULL) {
-                    return NGX_ABORT;
-                }
-
-                chain->buf = b;
-                chain->next = NULL;
-
-            } else if (!p->cacheable
-                       && !p->downstream_error
-                       && p->downstream->data == p->output_ctx
-                       && p->downstream->write->ready
-                       && !p->downstream->write->delayed)
-            {
-                /*
-                 * if the bufs are not needed to be saved in a cache and
-                 * a downstream is ready then write the bufs to a downstream
-                 */
-
-                p->upstream_blocked = 1;
-
-                ngx_log_debug0(NGX_LOG_DEBUG_EVENT, p->log, 0,
-                               "pipe downstream ready");
-
+            rc = ngx_event_pipe_get_bufs(p, &chain);
+            if (rc == NGX_BUSY) {
                 break;
+            }
 
-            } else if (p->cacheable
-                       || p->temp_file->offset < p->max_temp_file_size)
-            {
-
-                /*
-                 * if it is allowed, then save some bufs from p->in
-                 * to a temporary file, and add them to a p->out chain
-                 */
-
-                rc = ngx_event_pipe_write_chain_to_temp_file(p);
-
-                ngx_log_debug1(NGX_LOG_DEBUG_EVENT, p->log, 0,
-                               "pipe temp offset: %O", p->temp_file->offset);
-
-                if (rc == NGX_BUSY) {
-                    break;
-                }
-
-                if (rc != NGX_OK) {
-                    return rc;
-                }
-
-                chain = p->free_raw_bufs;
-                p->free_raw_bufs = NULL;
-
-            } else {
-
-                /* there are no bufs to read in */
-
-                ngx_log_debug0(NGX_LOG_DEBUG_EVENT, p->log, 0,
-                               "no pipe bufs to read in");
-
-                break;
+            if (rc != NGX_OK) {
+                return rc;
             }
 
             n = p->upstream->recv_chain(p->upstream, chain, limit);
@@ -329,41 +264,8 @@ ngx_event_pipe_read_upstream(ngx_event_pipe_t *p)
 
         delay = p->limit_rate ? (ngx_msec_t) n * 1000 / p->limit_rate : 0;
 
-        p->read_length += n;
-        cl = chain;
-        p->free_raw_bufs = NULL;
-
-        while (cl && n > 0) {
-
-            ngx_event_pipe_remove_shadow_links(cl->buf);
-
-            size = cl->buf->end - cl->buf->last;
-
-            if (n >= size) {
-                cl->buf->last = cl->buf->end;
-
-                /* STUB */ cl->buf->num = p->num++;
-
-                if (p->input_filter(p, cl->buf) == NGX_ERROR) {
-                    return NGX_ABORT;
-                }
-
-                n -= size;
-                ln = cl;
-                cl = cl->next;
-                ngx_free_chain(p->pool, ln);
-
-            } else {
-                cl->buf->last += n;
-                n = 0;
-            }
-        }
-
-        if (cl) {
-            for (ln = cl; ln->next; ln = ln->next) { /* void */ }
-
-            ln->next = p->free_raw_bufs;
-            p->free_raw_bufs = cl;
+        if (ngx_event_pipe_process_bufs(p, chain, n) != NGX_OK) {
+            return NGX_ABORT;
         }
 
         if (delay > 0) {
@@ -439,9 +341,7 @@ ngx_event_pipe_read_upstream(ngx_event_pipe_t *p)
 
             p->free_raw_bufs = cl->next;
 
-            /* STUB */ cl->buf->num = p->num++;
-
-            if (p->input_filter(p, cl->buf) == NGX_ERROR) {
+            if (ngx_event_pipe_filter_buf(p, cl->buf) == NGX_ERROR) {
                 return NGX_ABORT;
             }
 
@@ -456,9 +356,7 @@ ngx_event_pipe_read_upstream(ngx_event_pipe_t *p)
 
     if ((p->upstream_eof || p->upstream_error) && p->free_raw_bufs) {
 
-        /* STUB */ p->free_raw_bufs->buf->num = p->num++;
-
-        if (p->input_filter(p, p->free_raw_bufs->buf) == NGX_ERROR) {
+        if (ngx_event_pipe_filter_buf(p, p->free_raw_bufs->buf) == NGX_ERROR) {
             return NGX_ABORT;
         }
 
@@ -486,6 +384,146 @@ ngx_event_pipe_read_upstream(ngx_event_pipe_t *p)
     }
 
     return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_event_pipe_get_bufs(ngx_event_pipe_t *p, ngx_chain_t **out)
+{
+    ngx_int_t     rc;
+    ngx_buf_t    *b;
+    ngx_chain_t  *chain;
+
+    if (p->free_raw_bufs) {
+
+        /* use the free bufs if they exist */
+
+        chain = p->free_raw_bufs;
+        p->free_raw_bufs = NULL;
+
+    } else if (p->allocated < p->bufs.num) {
+
+        /* allocate a new buf if it's still allowed */
+
+        b = ngx_create_temp_buf(p->pool, p->bufs.size);
+        if (b == NULL) {
+            return NGX_ABORT;
+        }
+
+        p->allocated++;
+
+        chain = ngx_alloc_chain_link(p->pool);
+        if (chain == NULL) {
+            return NGX_ABORT;
+        }
+
+        chain->buf = b;
+        chain->next = NULL;
+
+    } else if (!p->cacheable
+               && !p->downstream_error
+               && p->downstream->data == p->output_ctx
+               && p->downstream->write->ready
+               && !p->downstream->write->delayed)
+    {
+        /*
+         * if the bufs are not needed to be saved in a cache and
+         * a downstream is ready then write the bufs to a downstream
+         */
+
+        p->upstream_blocked = 1;
+
+        ngx_log_debug0(NGX_LOG_DEBUG_EVENT, p->log, 0,
+                       "pipe downstream ready");
+
+        return NGX_BUSY;
+
+    } else if (p->cacheable || p->temp_file->offset < p->max_temp_file_size) {
+
+        /*
+         * if it is allowed, then save some bufs from p->in
+         * to a temporary file, and add them to a p->out chain
+         */
+
+        rc = ngx_event_pipe_write_chain_to_temp_file(p);
+
+        ngx_log_debug1(NGX_LOG_DEBUG_EVENT, p->log, 0,
+                       "pipe temp offset: %O", p->temp_file->offset);
+
+        if (rc != NGX_OK) {
+            return rc;
+        }
+
+        chain = p->free_raw_bufs;
+        p->free_raw_bufs = NULL;
+
+    } else {
+
+        /* there are no bufs to read in */
+
+        ngx_log_debug0(NGX_LOG_DEBUG_EVENT, p->log, 0,
+                       "no pipe bufs to read in");
+
+        return NGX_BUSY;
+    }
+
+    *out = chain;
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_event_pipe_process_bufs(ngx_event_pipe_t *p, ngx_chain_t *chain, ssize_t n)
+{
+    ssize_t       size;
+    ngx_chain_t  *cl, *ln;
+
+    p->read_length += n;
+    cl = chain;
+    p->free_raw_bufs = NULL;
+
+    while (cl && n > 0) {
+
+        ngx_event_pipe_remove_shadow_links(cl->buf);
+
+        size = cl->buf->end - cl->buf->last;
+
+        if (n >= size) {
+            cl->buf->last = cl->buf->end;
+
+            if (ngx_event_pipe_filter_buf(p, cl->buf) == NGX_ERROR) {
+                return NGX_ABORT;
+            }
+
+            n -= size;
+            ln = cl;
+            cl = cl->next;
+            ngx_free_chain(p->pool, ln);
+
+        } else {
+            cl->buf->last += n;
+            n = 0;
+        }
+    }
+
+    if (cl) {
+        for (ln = cl; ln->next; ln = ln->next) { /* void */ }
+
+        ln->next = p->free_raw_bufs;
+        p->free_raw_bufs = cl;
+    }
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_event_pipe_filter_buf(ngx_event_pipe_t *p, ngx_buf_t *b)
+{
+    /* STUB */ b->num = p->num++;
+
+    return p->input_filter(p, b);
 }
 
 
@@ -707,17 +745,9 @@ ngx_event_pipe_write_to_downstream(ngx_event_pipe_t *p)
 
             /* TODO: free buf if p->free_bufs && upstream done */
 
-            /* add the free shadow raw buf to p->free_raw_bufs */
-
-            if (cl->buf->last_shadow) {
-                if (ngx_event_pipe_add_free_buf(p, cl->buf->shadow) != NGX_OK) {
-                    return NGX_ABORT;
-                }
-
-                cl->buf->last_shadow = 0;
+            if (ngx_event_pipe_recycle_buf(p, cl->buf) != NGX_OK) {
+                return NGX_ABORT;
             }
-
-            cl->buf->shadow = NULL;
         }
     }
 
@@ -1093,6 +1123,25 @@ ngx_event_pipe_add_free_buf(ngx_event_pipe_t *p, ngx_buf_t *b)
 
 
 static ngx_int_t
+ngx_event_pipe_recycle_buf(ngx_event_pipe_t *p, ngx_buf_t *b)
+{
+    /* add the free shadow raw buf to p->free_raw_bufs */
+
+    if (b->last_shadow) {
+        if (ngx_event_pipe_add_free_buf(p, b->shadow) != NGX_OK) {
+            return NGX_ABORT;
+        }
+
+        b->last_shadow = 0;
+    }
+
+    b->shadow = NULL;
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
 ngx_event_pipe_drain_chains(ngx_event_pipe_t *p)
 {
     ngx_chain_t  *cl, *tl;
@@ -1111,15 +1160,10 @@ ngx_event_pipe_drain_chains(ngx_event_pipe_t *p)
         }
 
         while (cl) {
-            if (cl->buf->last_shadow) {
-                if (ngx_event_pipe_add_free_buf(p, cl->buf->shadow) != NGX_OK) {
-                    return NGX_ABORT;
-                }
-
-                cl->buf->last_shadow = 0;
+            if (ngx_event_pipe_recycle_buf(p, cl->buf) != NGX_OK) {
+                return NGX_ABORT;
             }
 
-            cl->buf->shadow = NULL;
             tl = cl->next;
             cl->next = p->free;
             p->free = cl;
