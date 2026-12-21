@@ -133,6 +133,7 @@ typedef struct {
 
 static ngx_int_t ngx_http_proxy_v2_create_request(ngx_http_request_t *r);
 static ngx_int_t ngx_http_proxy_v2_reinit_request(ngx_http_request_t *r);
+static ngx_uint_t ngx_http_proxy_v2_can_share_connection(ngx_connection_t *c);
 static ngx_http_proxy_v2_conn_t *ngx_http_proxy_v2_init_connection(
     ngx_http_request_t *r);
 static void ngx_http_proxy_v2_set_log(ngx_connection_t *c, ngx_log_t *log);
@@ -342,6 +343,24 @@ ngx_http_proxy_v2_handler(ngx_http_request_t *r)
     u->process_header = ngx_http_proxy_v2_process_header;
     u->abort_request = ngx_http_proxy_v2_abort_request;
     u->finalize_request = ngx_http_proxy_v2_finalize_request;
+
+    /* Share only connections with a fixed bind address and TLS identity. */
+
+    if (u->conf->local == NULL || u->conf->local->value == NULL) {
+        u->can_share_connection = ngx_http_proxy_v2_can_share_connection;
+    }
+
+#if (NGX_HTTP_SSL)
+    if (u->ssl && (plcf->proxy_lengths
+                   || (u->conf->ssl_name && u->conf->ssl_name->lengths)
+                   || (u->conf->ssl_certificate
+                       && u->conf->ssl_certificate->lengths)
+                   || (u->conf->ssl_certificate_key
+                       && u->conf->ssl_certificate_key->lengths)))
+    {
+        u->can_share_connection = NULL;
+    }
+#endif
 
     if (plcf->redirects) {
         u->rewrite_redirect = ngx_http_proxy_rewrite_redirect;
@@ -1102,6 +1121,19 @@ ngx_http_proxy_v2_reinit_request(ngx_http_request_t *r)
 }
 
 
+static ngx_uint_t
+ngx_http_proxy_v2_can_share_connection(ngx_connection_t *c)
+{
+    ngx_http_proxy_v2_conn_t  *h2c;
+
+    h2c = c->data;
+
+    return !h2c->failed && !h2c->goaway && !h2c->writing
+           && h2c->processing < h2c->max_streams
+           && h2c->next_stream_id <= NGX_HTTP_V2_MAX_WINDOW;
+}
+
+
 static ngx_http_proxy_v2_conn_t *
 ngx_http_proxy_v2_init_connection(ngx_http_request_t *r)
 {
@@ -1244,9 +1276,14 @@ ngx_http_proxy_v2_create_stream(ngx_http_request_t *r)
     pc = r->upstream->peer.connection;
     c = &stream->connection;
 
-    h2c = ngx_http_proxy_v2_init_connection(r);
-    if (h2c == NULL) {
-        return NULL;
+    if (r->upstream->shared) {
+        h2c = pc->data;
+
+    } else {
+        h2c = ngx_http_proxy_v2_init_connection(r);
+        if (h2c == NULL) {
+            return NULL;
+        }
     }
 
     stream->h2c = h2c;
