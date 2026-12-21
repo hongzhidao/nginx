@@ -497,6 +497,39 @@ ngx_event_pipe_get_bufs(ngx_event_pipe_t *p, ngx_chain_t **out)
 }
 
 
+size_t
+ngx_event_pipe_read_capacity(ngx_event_pipe_t *p, ngx_chain_t *chain,
+    size_t max)
+{
+    size_t  n, size;
+
+    /*
+     * During recv_chain(), free raw buffers are on the supplied chain.
+     * Count their writable tails and buffers we can still allocate.
+     */
+
+    n = p->bufs.num - p->allocated;
+
+    if (n > max / p->bufs.size) {
+        return max;
+    }
+
+    size = n * p->bufs.size;
+
+    for ( /* void */ ; chain; chain = chain->next) {
+        n = chain->buf->end - chain->buf->last;
+
+        if (n >= max - size) {
+            return max;
+        }
+
+        size += n;
+    }
+
+    return size;
+}
+
+
 static ngx_int_t
 ngx_event_pipe_process_bufs(ngx_event_pipe_t *p, ngx_chain_t *chain, ssize_t n)
 {
