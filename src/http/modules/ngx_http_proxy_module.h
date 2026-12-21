@@ -60,6 +60,7 @@ typedef struct {
     ngx_array_t                   *cookie_flags;
 
     ngx_http_complex_value_t      *method;
+    ngx_http_complex_value_t      *limit_rate;
     ngx_str_t                      location;
     ngx_str_t                      url;
 
