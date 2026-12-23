@@ -25,6 +25,7 @@ static ngx_http_upstream_rr_peer_t *ngx_http_upstream_get_peer(
 
 #if (NGX_HTTP_SSL)
 
+static void ngx_http_upstream_free_sessions(void *data);
 static ngx_int_t ngx_http_upstream_empty_set_session(ngx_peer_connection_t *pc,
     void *data);
 static void ngx_http_upstream_empty_save_session(ngx_peer_connection_t *pc,
@@ -39,6 +40,9 @@ ngx_http_upstream_init_round_robin(ngx_conf_t *cf,
 {
     ngx_url_t                      u;
     ngx_uint_t                     i, j, n, r, w, t;
+#if (NGX_HTTP_SSL)
+    ngx_pool_cleanup_t            *cln;
+#endif
     ngx_http_upstream_server_t    *server;
     ngx_http_upstream_rr_peer_t   *peer, **peerp;
     ngx_http_upstream_rr_peers_t  *peers, *backup;
@@ -251,8 +255,6 @@ ngx_http_upstream_init_round_robin(ngx_conf_t *cf,
             }
         }
 
-        us->peer.data = peers;
-
         /* backup servers */
 
         n = 0;
@@ -297,11 +299,11 @@ ngx_http_upstream_init_round_robin(ngx_conf_t *cf,
             && !resolve
 #endif
         ) {
-            return NGX_OK;
+            goto done;
         }
 
         if (n + r == 0 && !(us->flags & NGX_HTTP_UPSTREAM_BACKUP)) {
-            return NGX_OK;
+            goto done;
         }
 
         backup = ngx_pcalloc(cf->pool, sizeof(ngx_http_upstream_rr_peers_t));
@@ -407,7 +409,7 @@ ngx_http_upstream_init_round_robin(ngx_conf_t *cf,
 
         peers->next = backup;
 
-        return NGX_OK;
+        goto done;
     }
 
 
@@ -470,9 +472,28 @@ ngx_http_upstream_init_round_robin(ngx_conf_t *cf,
         peerp = &peer[i].next;
     }
 
+done:
+
     us->peer.data = peers;
 
-    /* implicitly defined upstream has no backup servers */
+#if (NGX_HTTP_SSL)
+
+#if (NGX_HTTP_UPSTREAM_ZONE)
+    if (us->shm_zone) {
+        /* Shared peers store serialized sessions in the slab pool. */
+        return NGX_OK;
+    }
+#endif
+
+    cln = ngx_pool_cleanup_add(cf->pool, 0);
+    if (cln == NULL) {
+        return NGX_ERROR;
+    }
+
+    cln->handler = ngx_http_upstream_free_sessions;
+    cln->data = peers;
+
+#endif
 
     return NGX_OK;
 }
@@ -1290,6 +1311,23 @@ ngx_http_upstream_save_round_robin_peer_session(ngx_peer_connection_t *pc,
                        "old session: %p", old_ssl_session);
 
         ngx_ssl_free_session(old_ssl_session);
+    }
+}
+
+
+static void
+ngx_http_upstream_free_sessions(void *data)
+{
+    ngx_http_upstream_rr_peers_t  *peers = data;
+
+    ngx_http_upstream_rr_peer_t  *peer;
+
+    for ( /* void */ ; peers; peers = peers->next) {
+        for (peer = peers->peer; peer; peer = peer->next) {
+            if (peer->ssl_session) {
+                ngx_ssl_free_session(peer->ssl_session);
+            }
+        }
     }
 }
 
