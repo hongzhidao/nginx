@@ -1227,7 +1227,7 @@ ngx_http_proxy_v2_write(ngx_http_proxy_v2_conn_t *h2c)
     off_t                        sent, limit;
     size_t                       lowat;
     ngx_int_t                    rc;
-    ngx_uint_t                   pending;
+    ngx_uint_t                   pending, submitted;
     ngx_chain_t                **ll;
 #if (NGX_DEBUG)
     ngx_chain_t                 *cl;
@@ -1238,6 +1238,7 @@ ngx_http_proxy_v2_write(ngx_http_proxy_v2_conn_t *h2c)
 
     pc = h2c->connection;
     lowat = 0;
+    submitted = 0;
 
     while (pc->write->ready) {
         s = h2c->writing;
@@ -1254,9 +1255,15 @@ ngx_http_proxy_v2_write(ngx_http_proxy_v2_conn_t *h2c)
                 break;
             }
 
+            if (submitted) {
+                ngx_post_event(pc->write, &ngx_posted_next_events);
+                break;
+            }
+
             ngx_queue_remove(&s->queue);
             s->queue.prev = NULL;
 
+            submitted = 1;
             h2c->writing = s;
 
             ll = &h2c->busy;
@@ -1583,8 +1590,11 @@ ngx_http_proxy_v2_queue_data(ngx_http_proxy_v2_stream_t *s, ngx_chain_t **ll)
 
     h2c = s->h2c;
 
+    /* Limit each turn to one frame's worth of DATA across all buffers. */
+
     limit = ngx_max(0, s->send_window);
     limit = ngx_min(limit, h2c->send_window);
+    limit = ngx_min(limit, NGX_HTTP_V2_DEFAULT_FRAME_SIZE);
 
     ngx_log_debug3(NGX_LOG_DEBUG_HTTP, h2c->connection->log, 0,
                    "http proxy output limit: %uz w:%z:%uz",
@@ -1606,8 +1616,7 @@ ngx_http_proxy_v2_queue_data(ngx_http_proxy_v2_stream_t *s, ngx_chain_t **ll)
                        b->file_last - b->file_pos);
 
         if (!ngx_buf_special(b)) {
-            len = ngx_min(limit, NGX_HTTP_V2_DEFAULT_FRAME_SIZE);
-            len = (size_t) ngx_min(ngx_buf_size(b), (off_t) len);
+            len = (size_t) ngx_min(ngx_buf_size(b), (off_t) limit);
 
             frame = ngx_http_proxy_v2_create_data_frame(s, in, len);
             if (frame == NULL) {
@@ -1626,7 +1635,7 @@ ngx_http_proxy_v2_queue_data(ngx_http_proxy_v2_stream_t *s, ngx_chain_t **ll)
             /* A split buffer still has data left on the input chain. */
 
             if (cl != in) {
-                continue;
+                break;
             }
 
             s->in = in->next;
