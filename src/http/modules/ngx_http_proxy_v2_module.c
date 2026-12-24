@@ -51,6 +51,8 @@ typedef struct {
     size_t                         recv_window;
     ngx_uint_t                     next_stream_id;
 
+    ngx_http_proxy_v2_parser_t     parser;
+
     unsigned                       goaway:1;
 } ngx_http_proxy_v2_conn_t;
 
@@ -64,7 +66,6 @@ typedef struct {
     ngx_chain_t                   *busy;
 
     ngx_http_proxy_v2_conn_t      *connection;
-    ngx_http_proxy_v2_parser_t     parser;
 
     ngx_uint_t                     id;
 
@@ -1044,8 +1045,6 @@ ngx_http_proxy_v2_reinit_request(ngx_http_request_t *r)
         return NGX_OK;
     }
 
-    ctx->parser.state = 0;
-    ctx->parser.parsing_headers = 0;
     ctx->header_sent = 0;
     ctx->output_closed = 0;
     ctx->output_blocked = 0;
@@ -1416,7 +1415,7 @@ ngx_http_proxy_v2_body_output_filter(void *data, ngx_chain_t *in)
             && ctx->output_closed
             && !ctx->output_blocked
             && !ctx->connection->goaway
-            && ctx->parser.state == ngx_http_proxy_v2_st_start)
+            && ctx->connection->parser.state == ngx_http_proxy_v2_st_start)
         {
             u->keepalive = 1;
         }
@@ -1442,6 +1441,9 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
     ngx_http_proxy_v2_parser_t     *parser;
     ngx_http_upstream_header_t     *hh;
     ngx_http_upstream_main_conf_t  *umcf;
+#if (NGX_HTTP_CACHE)
+    ngx_http_proxy_v2_parser_t      cached;
+#endif
 
     u = r->upstream;
     b = &u->buffer;
@@ -1455,9 +1457,12 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
 
 #if (NGX_HTTP_CACHE)
     if (r->cached) {
-        /* Cached headers may have been received on a different stream. */
+        /* The cache supplies the entire header block in one call. */
         ctx = ngx_http_get_module_ctx(r, ngx_http_proxy_v2_module);
         h2c = NULL;
+
+        ngx_memzero(&cached, sizeof(ngx_http_proxy_v2_parser_t));
+        parser = &cached;
 
     } else
 #endif
@@ -1468,9 +1473,9 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
         }
 
         h2c = ctx->connection;
+        parser = &h2c->parser;
     }
 
-    parser = &ctx->parser;
     umcf = ngx_http_get_module_main_conf(r, ngx_http_upstream_module);
 
     for ( ;; ) {
@@ -1806,7 +1811,7 @@ ngx_http_proxy_v2_non_buffered_filter(void *data, ssize_t bytes)
     }
 
     u = r->upstream;
-    parser = &ctx->parser;
+    parser = &ctx->connection->parser;
     b = &u->buffer;
 
     b->pos = b->last;
@@ -1906,7 +1911,7 @@ ngx_http_proxy_v2_body_filter(ngx_event_pipe_t *p, ngx_buf_t *b)
         return NGX_ERROR;
     }
 
-    parser = &ctx->parser;
+    parser = &ctx->connection->parser;
     buf = NULL;
     prev = &b->shadow;
 
@@ -2023,7 +2028,7 @@ ngx_http_proxy_v2_process_control_frame(ngx_http_request_t *r,
     ngx_http_proxy_v2_parser_t  *parser;
 
     u = r->upstream;
-    parser = &ctx->parser;
+    parser = &ctx->connection->parser;
 
     if (parser->type == NGX_HTTP_V2_GOAWAY_FRAME) {
 
@@ -2156,7 +2161,7 @@ ngx_http_proxy_v2_process_frames(ngx_http_request_t *r,
 
     u = r->upstream;
     h2c = ctx->connection;
-    parser = &ctx->parser;
+    parser = &h2c->parser;
 
     for ( ;; ) {
 
@@ -3667,7 +3672,7 @@ ngx_http_proxy_v2_parse_window_update(ngx_http_request_t *r,
     } state;
 
     h2c = ctx->connection;
-    parser = &ctx->parser;
+    parser = &h2c->parser;
 
     if (b->last - b->pos < (ssize_t) parser->rest) {
         last = b->last;
@@ -3785,7 +3790,7 @@ ngx_http_proxy_v2_parse_settings(ngx_http_request_t *r,
     } state;
 
     h2c = ctx->connection;
-    parser = &ctx->parser;
+    parser = &h2c->parser;
 
     if (b->last - b->pos < (ssize_t) parser->rest) {
         last = b->last;
@@ -3956,7 +3961,7 @@ ngx_http_proxy_v2_parse_ping(ngx_http_request_t *r,
         sw_data_8
     } state;
 
-    parser = &ctx->parser;
+    parser = &ctx->connection->parser;
 
     if (b->last - b->pos < (ssize_t) parser->rest) {
         last = b->last;
@@ -4103,7 +4108,8 @@ ngx_http_proxy_v2_send_ping_ack(ngx_http_request_t *r,
     f->stream_id_2 = 0;
     f->stream_id_3 = 0;
 
-    cl->buf->last = ngx_copy(cl->buf->last, ctx->parser.ping_data, 8);
+    cl->buf->last = ngx_copy(cl->buf->last, ctx->connection->parser.ping_data,
+                             8);
 
     *ll = cl;
 
