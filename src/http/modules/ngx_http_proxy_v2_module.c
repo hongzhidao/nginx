@@ -21,20 +21,19 @@ typedef enum {
     ngx_http_proxy_v2_st_stream_id_2,
     ngx_http_proxy_v2_st_stream_id_3,
     ngx_http_proxy_v2_st_stream_id_4,
-    ngx_http_proxy_v2_st_payload,
-    ngx_http_proxy_v2_st_padding
+    ngx_http_proxy_v2_st_payload
 } ngx_http_proxy_v2_state_e;
 
 
 typedef struct {
     ngx_uint_t                     stream_id;
-    size_t                         rest;        /* payload left to parse */
+    size_t                         rest;        /* includes padding */
 
     ngx_http_proxy_v2_state_e      state;
     u_char                         type;
     u_char                         flags;
     u_char                         padding;
-    unsigned                       parsing_headers:1;
+    unsigned                       continuation:1;
 
     ngx_uint_t                     frame_state;
     ngx_uint_t                     error;
@@ -1492,7 +1491,7 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
                  * started parsing headers yet
                  */
 
-                if (!parser->parsing_headers) {
+                if (!parser->continuation) {
                     b->pos = pos;
                     b->last = b->pos;
                 }
@@ -1504,21 +1503,7 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
                 return NGX_HTTP_UPSTREAM_INVALID_HEADER;
             }
 
-            /*
-             * RFC 7540 says that implementations MUST discard frames
-             * that have unknown or unsupported types.  However, extension
-             * frames that appear in the middle of a header block are
-             * not permitted.  Also, for obvious reasons CONTINUATION frames
-             * cannot appear before headers, and DATA frames are not expected
-             * to appear before all headers are parsed.
-             */
-
-            if (parser->type == NGX_HTTP_V2_DATA_FRAME
-                || (parser->type == NGX_HTTP_V2_CONTINUATION_FRAME
-                    && !parser->parsing_headers)
-                || (parser->type != NGX_HTTP_V2_CONTINUATION_FRAME
-                    && parser->parsing_headers))
-            {
+            if (parser->type == NGX_HTTP_V2_DATA_FRAME) {
                 ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                               "upstream sent unexpected http2 frame: %d",
                               parser->type);
@@ -1734,8 +1719,7 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
 
         /* rc == NGX_AGAIN */
 
-        if (parser->rest == 0) {
-            parser->state = ngx_http_proxy_v2_st_start;
+        if (parser->state == ngx_http_proxy_v2_st_start) {
             continue;
         }
 
@@ -2210,17 +2194,6 @@ ngx_http_proxy_v2_process_frames(ngx_http_request_t *r,
                 return NGX_ERROR;
             }
 
-            if ((parser->type == NGX_HTTP_V2_CONTINUATION_FRAME
-                 && !parser->parsing_headers)
-                || (parser->type != NGX_HTTP_V2_CONTINUATION_FRAME
-                    && parser->parsing_headers))
-            {
-                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                              "upstream sent unexpected http2 frame: %d",
-                              parser->type);
-                return NGX_ERROR;
-            }
-
             if (parser->type == NGX_HTTP_V2_DATA_FRAME) {
 
                 if (parser->stream_id != ctx->id) {
@@ -2280,27 +2253,6 @@ ngx_http_proxy_v2_process_frames(ngx_http_request_t *r,
                               parser->stream_id);
                 return NGX_ERROR;
             }
-
-            parser->padding = 0;
-        }
-
-        if (parser->state == ngx_http_proxy_v2_st_padding) {
-
-            if (b->last - b->pos < (ssize_t) parser->rest) {
-                parser->rest -= b->last - b->pos;
-                b->pos = b->last;
-                return NGX_AGAIN;
-            }
-
-            b->pos += parser->rest;
-            parser->rest = 0;
-            parser->state = ngx_http_proxy_v2_st_start;
-
-            if (parser->flags & NGX_HTTP_V2_END_STREAM_FLAG) {
-                ctx->done = 1;
-            }
-
-            continue;
         }
 
         /* frame payload */
@@ -2417,14 +2369,7 @@ ngx_http_proxy_v2_process_frames(ngx_http_request_t *r,
                 return NGX_ERROR;
             }
 
-            if (rc == NGX_HTTP_PARSE_HEADER_DONE) {
-                continue;
-            }
-
-            /* rc == NGX_AGAIN */
-
-            if (parser->rest == 0) {
-                parser->state = ngx_http_proxy_v2_st_start;
+            if (parser->state == ngx_http_proxy_v2_st_start) {
                 continue;
             }
 
@@ -2479,31 +2424,19 @@ ngx_http_proxy_v2_process_frames(ngx_http_request_t *r,
                               parser->padding, parser->rest);
                 return NGX_ERROR;
             }
-
-            continue;
         }
 
-        if (parser->padding == parser->rest) {
-
-            if (parser->padding) {
-                parser->state = ngx_http_proxy_v2_st_padding;
-
-            } else {
-                parser->state = ngx_http_proxy_v2_st_start;
-
-                if (parser->flags & NGX_HTTP_V2_END_STREAM_FLAG) {
-                    ctx->done = 1;
-                }
-            }
-
-            continue;
+        if (parser->rest > parser->padding) {
+            return (b->pos == b->last) ? NGX_AGAIN : NGX_OK;
         }
 
-        if (b->pos == b->last) {
+        if (ngx_http_proxy_v2_skip_frame(parser, b) == NGX_AGAIN) {
             return NGX_AGAIN;
         }
 
-        return NGX_OK;
+        if (parser->flags & NGX_HTTP_V2_END_STREAM_FLAG) {
+            ctx->done = 1;
+        }
     }
 }
 
@@ -2583,16 +2516,34 @@ ngx_http_proxy_v2_parse_frame(ngx_http_proxy_v2_parser_t *parser, ngx_buf_t *b,
                            parser->type, parser->rest, parser->flags,
                            parser->stream_id);
 
+            /* A header block cannot be interleaved with other frames. */
+
+            if ((parser->type == NGX_HTTP_V2_CONTINUATION_FRAME)
+                != parser->continuation)
+            {
+                ngx_log_error(NGX_LOG_ERR, log, 0,
+                              "upstream sent unexpected http2 frame: %d",
+                              parser->type);
+                return NGX_ERROR;
+            }
+
+            if (parser->type == NGX_HTTP_V2_HEADERS_FRAME
+                || parser->type == NGX_HTTP_V2_CONTINUATION_FRAME)
+            {
+                parser->continuation =
+                                !(parser->flags & NGX_HTTP_V2_END_HEADERS_FLAG);
+            }
+
             b->pos = p + 1;
 
             parser->state = ngx_http_proxy_v2_st_payload;
             parser->frame_state = 0;
+            parser->padding = 0;
 
             return NGX_OK;
 
         /* suppress warning */
         case ngx_http_proxy_v2_st_payload:
-        case ngx_http_proxy_v2_st_padding:
             break;
         }
     }
@@ -2620,8 +2571,7 @@ ngx_http_proxy_v2_parse_header(ngx_http_request_t *r,
         sw_dependency_3,
         sw_dependency_4,
         sw_weight,
-        sw_fragment,
-        sw_padding
+        sw_fragment
     } state;
 
     state = parser->frame_state;
@@ -2632,7 +2582,6 @@ ngx_http_proxy_v2_parse_header(ngx_http_request_t *r,
                        "http proxy parse header: start");
 
         if (parser->type == NGX_HTTP_V2_HEADERS_FRAME) {
-            parser->parsing_headers = 1;
             ctx->fragment_state = 0;
             ctx->header_limit = r->upstream->conf->buffer_size;
 
@@ -2665,7 +2614,6 @@ ngx_http_proxy_v2_parse_header(ngx_http_request_t *r,
             state = sw_fragment;
         }
 
-        parser->padding = 0;
         parser->frame_state = state;
     }
 
@@ -2737,7 +2685,6 @@ ngx_http_proxy_v2_parse_header(ngx_http_request_t *r,
             /* suppress warning */
             case sw_start:
             case sw_fragment:
-            case sw_padding:
                 break;
             }
         }
@@ -2762,66 +2709,29 @@ ngx_http_proxy_v2_parse_header(ngx_http_request_t *r,
             return NGX_ERROR;
         }
 
-        state = sw_fragment;
-        parser->frame_state = state;
+        parser->frame_state = sw_fragment;
     }
 
-    if (state == sw_fragment) {
-
+    if (parser->rest > parser->padding) {
         rc = ngx_http_proxy_v2_parse_fragment(r, ctx, parser, b);
-
-        if (rc == NGX_AGAIN) {
-            return NGX_AGAIN;
+        if (rc != NGX_DONE) {
+            return rc;
         }
-
-        if (rc == NGX_ERROR) {
-            return NGX_ERROR;
-        }
-
-        if (rc == NGX_OK) {
-            return NGX_OK;
-        }
-
-        /* rc == NGX_DONE */
-
-        state = sw_padding;
-        parser->frame_state = state;
     }
 
-    if (state == sw_padding) {
-
-        if (b->last - b->pos < (ssize_t) parser->rest) {
-
-            parser->rest -= b->last - b->pos;
-            b->pos = b->last;
-
-            return NGX_AGAIN;
-        }
-
-        b->pos += parser->rest;
-        parser->rest = 0;
-
-        parser->state = ngx_http_proxy_v2_st_start;
-
-        if (parser->flags & NGX_HTTP_V2_END_HEADERS_FLAG) {
-
-            if (ctx->fragment_state) {
-                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                              "upstream sent truncated http2 header");
-                return NGX_ERROR;
-            }
-
-            parser->parsing_headers = 0;
-
-            return NGX_HTTP_PARSE_HEADER_DONE;
-        }
-
+    if (ngx_http_proxy_v2_skip_frame(parser, b) == NGX_AGAIN
+        || parser->continuation)
+    {
         return NGX_AGAIN;
     }
 
-    /* unreachable */
+    if (ctx->fragment_state) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "upstream sent truncated http2 header");
+        return NGX_ERROR;
+    }
 
-    return NGX_ERROR;
+    return NGX_HTTP_PARSE_HEADER_DONE;
 }
 
 
