@@ -175,6 +175,8 @@ static ngx_int_t ngx_http_proxy_v2_send_output_queue(
     ngx_http_proxy_v2_conn_t *h2c, off_t limit);
 static void ngx_http_proxy_v2_recycle_output(ngx_http_proxy_v2_conn_t *h2c,
     ngx_chain_t *rest);
+static ngx_int_t ngx_http_proxy_v2_charge_connection(
+    ngx_http_proxy_v2_conn_t *h2c, size_t size);
 static ngx_int_t ngx_http_proxy_v2_process_header(ngx_http_request_t *r);
 static ngx_int_t ngx_http_proxy_v2_process_header_block(ngx_http_request_t *r,
     ngx_http_proxy_v2_parser_t *parser);
@@ -1914,6 +1916,37 @@ ngx_http_proxy_v2_recycle_output(ngx_http_proxy_v2_conn_t *h2c,
 
 
 static ngx_int_t
+ngx_http_proxy_v2_charge_connection(ngx_http_proxy_v2_conn_t *h2c, size_t size)
+{
+    size_t  window, update;
+
+    if (size > h2c->recv_window) {
+        ngx_log_error(NGX_LOG_ERR, h2c->connection->log, 0,
+                      "upstream violated connection flow control, "
+                      "received %uz data frame with window %uz",
+                      size, h2c->recv_window);
+        return NGX_ERROR;
+    }
+
+    window = h2c->recv_window - size;
+
+    if (window < NGX_HTTP_V2_MAX_WINDOW / 4) {
+        update = NGX_HTTP_V2_MAX_WINDOW - window;
+
+        if (ngx_http_proxy_v2_send_window_update(h2c, 0, update) != NGX_OK) {
+            return NGX_ERROR;
+        }
+
+        window = NGX_HTTP_V2_MAX_WINDOW;
+    }
+
+    h2c->recv_window = window;
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
 ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
 {
     u_char                      *pos;
@@ -2582,27 +2615,13 @@ ngx_http_proxy_v2_process_frames(ngx_http_request_t *r,
                     return NGX_ERROR;
                 }
 
-                if (parser->rest > h2c->recv_window) {
-                    ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                                  "upstream violated connection flow control, "
-                                  "received %uz data frame with window %uz",
-                                  parser->rest, h2c->recv_window);
+                if (ngx_http_proxy_v2_charge_connection(h2c, parser->rest)
+                    != NGX_OK)
+                {
                     return NGX_ERROR;
                 }
 
                 s->recv_window -= parser->rest;
-                h2c->recv_window -= parser->rest;
-
-                if (h2c->recv_window < NGX_HTTP_V2_MAX_WINDOW / 4) {
-                    if (ngx_http_proxy_v2_send_window_update(h2c, 0,
-                                     NGX_HTTP_V2_MAX_WINDOW - h2c->recv_window)
-                        != NGX_OK)
-                    {
-                        return NGX_ERROR;
-                    }
-
-                    h2c->recv_window = NGX_HTTP_V2_MAX_WINDOW;
-                }
 
                 if (s->recv_window < NGX_HTTP_V2_MAX_WINDOW / 4) {
                     if (ngx_http_proxy_v2_send_window_update(h2c,
