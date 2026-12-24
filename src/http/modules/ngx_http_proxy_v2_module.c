@@ -2816,6 +2816,7 @@ static ngx_int_t
 ngx_http_proxy_v2_process_control_frame(ngx_http_proxy_v2_conn_t *h2c,
     ngx_http_proxy_v2_stream_t *s)
 {
+    size_t                       size;
     ngx_int_t                    rc;
     ngx_buf_t                   *b;
     ngx_http_proxy_v2_parser_t  *parser;
@@ -2823,13 +2824,24 @@ ngx_http_proxy_v2_process_control_frame(ngx_http_proxy_v2_conn_t *h2c,
     b = &h2c->buffer;
     parser = &h2c->parser;
 
-    /* The read-ahead buffer fits any frame we allow. */
+    /*
+     * The read-ahead buffer fits any frame we allow.  Apply the GOAWAY
+     * limit as soon as possible, before skipping optional debug data.
+     */
+
+    size = parser->rest;
 
     if (parser->type == NGX_HTTP_V2_GOAWAY_FRAME) {
         h2c->goaway = 1;
+
+        if (parser->state == ngx_http_proxy_v2_st_payload) {
+            return ngx_http_proxy_v2_skip_frame(parser, b);
+        }
+
+        size = ngx_min(size, 8);
     }
 
-    if (b->last - b->pos < (ssize_t) parser->rest) {
+    if (b->last - b->pos < (ssize_t) size) {
         return NGX_AGAIN;
     }
 
@@ -2873,6 +2885,7 @@ ngx_http_proxy_v2_process_control_frame(ngx_http_proxy_v2_conn_t *h2c,
         return rc;
     }
 
+    parser->state = ngx_http_proxy_v2_st_payload;
     return ngx_http_proxy_v2_skip_frame(parser, b);
 }
 
