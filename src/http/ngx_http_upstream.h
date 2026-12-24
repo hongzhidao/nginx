@@ -368,6 +368,7 @@ struct ngx_http_upstream_s {
     ngx_buf_t                        from_client;
 
     ngx_buf_t                        buffer;
+    ngx_int_t                        header_result;
     off_t                            length;
     off_t                            early_hints_length;
 
