@@ -125,7 +125,7 @@ struct ngx_http_proxy_v2_stream_s {
     unsigned                       out_closed:1;
     unsigned                       end_stream:1;
     unsigned                       done:1;
-    unsigned                       rst:1;
+    unsigned                       rst_received:1;
 };
 
 
@@ -1999,25 +1999,6 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
 
         if (s) {
 
-            if (parser->type == NGX_HTTP_V2_RST_STREAM_FRAME) {
-                rc = ngx_http_proxy_v2_parse_rst_stream(parser, b,
-                                                        r->connection->log);
-
-                if (rc == NGX_AGAIN) {
-                    return NGX_AGAIN;
-                }
-
-                if (rc == NGX_ERROR) {
-                    return NGX_HTTP_UPSTREAM_INVALID_HEADER;
-                }
-
-                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                              "upstream rejected request with error %ui",
-                              parser->error);
-
-                return NGX_HTTP_UPSTREAM_INVALID_HEADER;
-            }
-
             rc = ngx_http_proxy_v2_process_control_frame(s->h2c, s, b);
 
             if (rc == NGX_AGAIN) {
@@ -2385,6 +2366,31 @@ ngx_http_proxy_v2_process_control_frame(ngx_http_proxy_v2_conn_t *h2c,
 
     switch (parser->type) {
 
+    case NGX_HTTP_V2_RST_STREAM_FRAME:
+
+        rc = ngx_http_proxy_v2_parse_rst_stream(parser, b,
+                                                h2c->connection->log);
+        if (rc != NGX_OK) {
+            return rc;
+        }
+
+        if (parser->error || !s->done) {
+            ngx_log_error(NGX_LOG_ERR, h2c->connection->log, 0,
+                          "upstream rejected request with error %ui",
+                          parser->error);
+            return NGX_ERROR;
+        }
+
+        if (s->rst_received) {
+            ngx_log_error(NGX_LOG_ERR, h2c->connection->log, 0,
+                          "upstream sent frame for closed stream %ui",
+                          parser->stream_id);
+            return NGX_ERROR;
+        }
+
+        s->rst_received = 1;
+        return NGX_OK;
+
     case NGX_HTTP_V2_GOAWAY_FRAME:
 
         rc = ngx_http_proxy_v2_parse_goaway(parser, b, h2c->connection->log);
@@ -2572,38 +2578,6 @@ ngx_http_proxy_v2_process_frames(ngx_http_request_t *r,
         }
 
         /* frame payload */
-
-        if (parser->type == NGX_HTTP_V2_RST_STREAM_FRAME) {
-
-            rc = ngx_http_proxy_v2_parse_rst_stream(parser, b,
-                                                    r->connection->log);
-
-            if (rc == NGX_AGAIN) {
-                return NGX_AGAIN;
-            }
-
-            if (rc == NGX_ERROR) {
-                return NGX_ERROR;
-            }
-
-            if (parser->error || !s->done) {
-                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                              "upstream rejected request with error %ui",
-                              parser->error);
-                return NGX_ERROR;
-            }
-
-            if (s->rst) {
-                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                              "upstream sent frame for closed stream %ui",
-                              parser->stream_id);
-                return NGX_ERROR;
-            }
-
-            s->rst = 1;
-
-            continue;
-        }
 
         rc = ngx_http_proxy_v2_process_control_frame(h2c, s, b);
 
