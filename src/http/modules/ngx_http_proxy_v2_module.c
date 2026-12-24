@@ -144,6 +144,9 @@ static ngx_int_t ngx_http_proxy_v2_create_request(ngx_http_request_t *r);
 static ngx_int_t ngx_http_proxy_v2_reinit_request(ngx_http_request_t *r);
 static ngx_connection_t *ngx_http_proxy_v2_create_stream(ngx_http_request_t *r);
 static void ngx_http_proxy_v2_close_stream(ngx_connection_t *c);
+#if (NGX_HTTP_SSL)
+static void ngx_http_proxy_v2_ssl_save_session(ngx_connection_t *c);
+#endif
 static void ngx_http_proxy_v2_fail_stream(ngx_http_proxy_v2_stream_t *stream,
     ngx_int_t rc);
 static void ngx_http_proxy_v2_fail_connection(ngx_http_proxy_v2_conn_t *h2c,
@@ -1170,8 +1173,15 @@ ngx_http_proxy_v2_create_stream(ngx_http_request_t *r)
     c->write->ready = pc->write->ready;
     c->write->write = 1;
 
+    pc->data = h2c;
     pc->read->handler = ngx_http_proxy_v2_read_handler;
     pc->write->handler = ngx_http_proxy_v2_write_handler;
+
+#if (NGX_HTTP_SSL)
+    if (pc->ssl && r->upstream->conf->ssl_session_reuse) {
+        pc->ssl->save_session = ngx_http_proxy_v2_ssl_save_session;
+    }
+#endif
 
     if (pc->read->ready) {
         ngx_post_event(pc->read, &ngx_posted_events);
@@ -1209,6 +1219,12 @@ ngx_http_proxy_v2_close_stream(ngx_connection_t *c)
     if (h2c->processing == 0) {
         r = c->data;
 
+#if (NGX_HTTP_SSL)
+        if (h2c->connection->ssl) {
+            h2c->connection->ssl->save_session = NULL;
+        }
+#endif
+
         if (stream->done && stream->out_closed
             && !c->error && !h2c->goaway && !h2c->failed
             && h2c->parser.state == ngx_http_proxy_v2_st_start
@@ -1223,6 +1239,31 @@ ngx_http_proxy_v2_close_stream(ngx_connection_t *c)
         }
     }
 }
+
+
+#if (NGX_HTTP_SSL)
+
+static void
+ngx_http_proxy_v2_ssl_save_session(ngx_connection_t *c)
+{
+    ngx_http_request_t          *r;
+    ngx_http_upstream_t         *u;
+    ngx_http_proxy_v2_conn_t    *h2c;
+    ngx_http_proxy_v2_stream_t  *s;
+
+    /* A post-handshake ticket can use any live stream's peer. */
+
+    h2c = c->data;
+    s = ngx_rbtree_data(h2c->streams.root, ngx_http_proxy_v2_stream_t, node);
+    r = s->connection.data;
+    u = r->upstream;
+
+    ngx_http_set_log_request(r->connection->log, r);
+
+    u->peer.save_session(&u->peer, u->peer.data);
+}
+
+#endif
 
 
 static void
@@ -1309,16 +1350,12 @@ ngx_http_proxy_v2_set_stream_log(ngx_http_proxy_v2_stream_t *s)
 static void
 ngx_http_proxy_v2_read_handler(ngx_event_t *rev)
 {
-    ngx_int_t                    rc;
-    ngx_connection_t            *pc;
-    ngx_http_request_t          *r;
-    ngx_http_proxy_v2_conn_t    *h2c;
-    ngx_http_proxy_v2_stream_t  *stream;
+    ngx_int_t                  rc;
+    ngx_connection_t          *pc;
+    ngx_http_proxy_v2_conn_t  *h2c;
 
     pc = rev->data;
-    r = pc->data;
-    stream = (ngx_http_proxy_v2_stream_t *) r->upstream->connection;
-    h2c = stream->h2c;
+    h2c = pc->data;
 
     if (h2c->failed) {
         return;
@@ -1344,22 +1381,20 @@ ngx_http_proxy_v2_read_handler(ngx_event_t *rev)
 static void
 ngx_http_proxy_v2_write_handler(ngx_event_t *wev)
 {
-    ngx_int_t                    rc;
-    ngx_connection_t            *pc;
-    ngx_http_request_t          *r;
-    ngx_http_proxy_v2_stream_t  *s;
+    ngx_int_t                  rc;
+    ngx_connection_t          *pc;
+    ngx_http_proxy_v2_conn_t  *h2c;
 
     pc = wev->data;
-    r = pc->data;
-    s = (ngx_http_proxy_v2_stream_t *) r->upstream->connection;
+    h2c = pc->data;
 
-    if (s->h2c->failed) {
+    if (h2c->failed) {
         return;
     }
 
-    rc = ngx_http_proxy_v2_write(s->h2c);
+    rc = ngx_http_proxy_v2_write(h2c);
     if (rc != NGX_OK) {
-        ngx_http_proxy_v2_fail_connection(s->h2c, rc);
+        ngx_http_proxy_v2_fail_connection(h2c, rc);
     }
 }
 
