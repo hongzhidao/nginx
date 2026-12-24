@@ -1256,6 +1256,7 @@ ngx_http_proxy_v2_body_output_filter(void *data, ngx_chain_t *in)
             b->shadow = in->buf;
             b->last_shadow = next;
 
+            b->flush = 1;
             b->last_buf = 0;
             b->last_in_chain = 0;
 
