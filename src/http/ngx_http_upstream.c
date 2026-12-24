@@ -1733,6 +1733,7 @@ ngx_http_upstream_connect(ngx_http_request_t *r, ngx_http_upstream_t *u)
     u->request_body_sent = 0;
     u->request_body_blocked = 0;
     u->response_received = 0;
+    u->header_result = NGX_AGAIN;
 
     if (rc == NGX_AGAIN) {
         ngx_add_timer(c->write, u->conf->connect_timeout);
@@ -2560,6 +2561,13 @@ ngx_http_upstream_process_header(ngx_http_request_t *r, ngx_http_upstream_t *u)
         if (u->create_stream) {
             return;
         }
+    }
+
+    /* The connection reader may have rejected the stream before headers. */
+
+    if (u->header_result != NGX_AGAIN) {
+        rc = u->header_result;
+        goto done;
     }
 
     if (u->buffer.start == NULL) {
