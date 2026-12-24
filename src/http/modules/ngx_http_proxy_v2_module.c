@@ -303,8 +303,6 @@ ngx_http_proxy_v2_handler(ngx_http_request_t *r)
 
     plcf = ngx_http_get_module_loc_conf(r, ngx_http_proxy_module);
 
-    plcf->upstream.preserve_output = 1;
-
     u = r->upstream;
 
     if (plcf->proxy_lengths == NULL) {
@@ -351,7 +349,7 @@ ngx_http_proxy_v2_handler(ngx_http_request_t *r)
         u->rewrite_cookie = ngx_http_proxy_rewrite_cookie;
     }
 
-    u->buffering = plcf->upstream.buffering;
+    u->buffering = 1;
 
     u->pipe = ngx_pcalloc(r->pool, sizeof(ngx_event_pipe_t));
     if (u->pipe == NULL) {
@@ -362,8 +360,6 @@ ngx_http_proxy_v2_handler(ngx_http_request_t *r)
     u->pipe->input_ctx = r;
 
     u->input_filter_init = ngx_http_proxy_v2_filter_init;
-    u->input_filter = ngx_http_upstream_non_buffered_filter;
-    u->input_filter_ctx = r;
 
     u->accel = 1;
 
@@ -1593,12 +1589,6 @@ ngx_http_proxy_v2_stream_recv(ngx_connection_t *c, u_char *buf, size_t size)
     }
 
     if (s->input.len == 0) {
-        if (s->headers_received && s->done) {
-            c->read->ready = 0;
-            c->read->eof = 1;
-            return 0;
-        }
-
         return NGX_AGAIN;
     }
 
@@ -2791,11 +2781,9 @@ ngx_http_proxy_v2_filter_init(void *data)
             return NGX_ERROR;
         }
 
-        u->length = 0;
         u->pipe->length = 0;
 
     } else {
-        u->length = -1;
         u->pipe->length = 1;
     }
 
