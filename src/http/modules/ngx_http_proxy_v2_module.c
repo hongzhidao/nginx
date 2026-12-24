@@ -2830,6 +2830,16 @@ ngx_http_proxy_v2_process_control_frame(ngx_http_proxy_v2_conn_t *h2c,
     b = &h2c->buffer;
     parser = &h2c->parser;
 
+    /* The read-ahead buffer fits any frame we allow. */
+
+    if (parser->type == NGX_HTTP_V2_GOAWAY_FRAME) {
+        h2c->goaway = 1;
+    }
+
+    if (b->last - b->pos < (ssize_t) parser->rest) {
+        return NGX_AGAIN;
+    }
+
     switch (parser->type) {
 
     case NGX_HTTP_V2_RST_STREAM_FRAME:
@@ -2859,8 +2869,6 @@ ngx_http_proxy_v2_process_control_frame(ngx_http_proxy_v2_conn_t *h2c,
         return NGX_OK;
 
     case NGX_HTTP_V2_GOAWAY_FRAME:
-
-        h2c->goaway = 1;
 
         rc = ngx_http_proxy_v2_parse_goaway(parser, b, h2c->connection->log);
         if (rc != NGX_OK) {
