@@ -44,6 +44,10 @@ struct ngx_event_pipe_s {
     ngx_event_pipe_input_filter_pt    input_filter;
     void                             *input_ctx;
 
+    /* A connection reader supplies input and returns NGX_BUSY for space. */
+    ngx_int_t                       (*read_input)(ngx_event_pipe_t *p);
+    ngx_int_t                       (*update_window)(ngx_event_pipe_t *p);
+
     ngx_event_pipe_output_filter_pt   output_filter;
     void                             *output_ctx;
 
