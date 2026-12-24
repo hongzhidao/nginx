@@ -279,6 +279,10 @@ ngx_handle_read_event(ngx_event_t *rev, ngx_uint_t flags)
 
 #endif
 
+    if (rev->virtual_event) {
+        return NGX_OK;
+    }
+
     if (ngx_event_flags & NGX_USE_CLEAR_EVENT) {
 
         /* kqueue, epoll */
@@ -346,6 +350,10 @@ ngx_int_t
 ngx_handle_write_event(ngx_event_t *wev, size_t lowat)
 {
     ngx_connection_t  *c;
+
+    if (wev->virtual_event) {
+        return NGX_OK;
+    }
 
     c = wev->data;
 
