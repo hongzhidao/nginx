@@ -1103,28 +1103,23 @@ ngx_http_proxy_v2_body_output_filter(void *data, ngx_chain_t *in)
 
         ctx->header_sent = 1;
 
+        b = ctx->in->buf;
+        p = b->pos + sizeof(ngx_http_proxy_v2_connection_start) - 1;
+
         if (ctx->id != 1) {
-            /*
-             * keepalive connection: skip connection preface,
-             * update stream identifiers
-             */
+            /* Skip the connection preface on a reused connection. */
+            b->pos = p;
+        }
 
-            b = ctx->in->buf;
-            b->pos += sizeof(ngx_http_proxy_v2_connection_start) - 1;
+        /*
+         * A retry can reuse the header buffer on a different stream.
+         * Set the stream id in HEADERS and CONTINUATION on each attempt.
+         */
 
-            p = b->pos;
-
-            while (p < b->last) {
-                f = (ngx_http_proxy_v2_frame_t *) p;
-                p += sizeof(ngx_http_proxy_v2_frame_t);
-
-                f->stream_id_0 = (u_char) ((ctx->id >> 24) & 0xff);
-                f->stream_id_1 = (u_char) ((ctx->id >> 16) & 0xff);
-                f->stream_id_2 = (u_char) ((ctx->id >> 8) & 0xff);
-                f->stream_id_3 = (u_char) (ctx->id & 0xff);
-
-                p += (f->length_0 << 16) + (f->length_1 << 8) + f->length_2;
-            }
+        while (p < b->last) {
+            len = ngx_http_v2_parse_length(ngx_http_v2_parse_uint32(p));
+            p = ngx_http_v2_write_sid(p + 5, ctx->id);
+            p += len;
         }
 
         if (ctx->in->buf->last_buf) {
