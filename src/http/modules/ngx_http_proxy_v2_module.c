@@ -37,6 +37,7 @@ typedef struct {
 
     ngx_uint_t                     frame_state;
     ngx_uint_t                     error;
+    ngx_uint_t                     last_stream_id;
     ngx_uint_t                     window_update;
     ngx_uint_t                     setting_id;
     ngx_uint_t                     setting_value;
@@ -49,6 +50,7 @@ typedef struct {
     size_t                         send_window;
     size_t                         recv_window;
     ngx_uint_t                     next_stream_id;
+    ngx_uint_t                     last_stream_id;
 
     ngx_http_proxy_v2_parser_t     parser;
 
@@ -2009,44 +2011,40 @@ ngx_http_proxy_v2_process_control_frame(ngx_http_request_t *r,
 {
     ngx_int_t                    rc;
     ngx_http_upstream_t         *u;
+    ngx_http_proxy_v2_conn_t    *h2c;
     ngx_http_proxy_v2_parser_t  *parser;
 
     u = r->upstream;
-    parser = &ctx->connection->parser;
+    h2c = ctx->connection;
+    parser = &h2c->parser;
 
     if (parser->type == NGX_HTTP_V2_GOAWAY_FRAME) {
 
         rc = ngx_http_proxy_v2_parse_goaway(parser, b, r->connection->log);
-
-        if (rc == NGX_AGAIN) {
-            return NGX_AGAIN;
+        if (rc != NGX_OK) {
+            return rc;
         }
 
-        if (rc == NGX_ERROR) {
-            return NGX_ERROR;
+        /* A subsequent GOAWAY can only lower the last stream id. */
+
+        if (!h2c->goaway || parser->last_stream_id < h2c->last_stream_id) {
+            h2c->last_stream_id = parser->last_stream_id;
         }
 
-        /*
-         * If stream_id is lower than one we use, our
-         * request won't be processed and needs to be retried.
-         * If stream_id is greater or equal to the one we use,
-         * we can continue normally (except we can't use this
-         * connection for additional requests).  If there is
-         * a real error, the connection will be closed.
-         */
+        h2c->goaway = 1;
 
-        if (parser->stream_id < ctx->id) {
+        if (ctx->id > h2c->last_stream_id) {
 
             /* TODO: we can retry non-idempotent requests */
 
-            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                          "upstream sent goaway with error %ui",
-                          parser->error);
+            ngx_log_error((parser->error ? NGX_LOG_ERR : NGX_LOG_INFO),
+                          r->connection->log, 0,
+                          "upstream sent goaway with error %ui, "
+                          "last stream id: %ui", parser->error,
+                          h2c->last_stream_id);
 
             return NGX_ERROR;
         }
-
-        ctx->connection->goaway = 1;
 
         return NGX_OK;
     }
@@ -3505,22 +3503,22 @@ ngx_http_proxy_v2_parse_goaway(ngx_http_proxy_v2_parser_t *parser, ngx_buf_t *b,
         switch (state) {
 
         case sw_start:
-            parser->stream_id = (ch & 0x7f) << 24;
+            parser->last_stream_id = (ch & 0x7f) << 24;
             state = sw_last_stream_id_2;
             break;
 
         case sw_last_stream_id_2:
-            parser->stream_id |= ch << 16;
+            parser->last_stream_id |= ch << 16;
             state = sw_last_stream_id_3;
             break;
 
         case sw_last_stream_id_3:
-            parser->stream_id |= ch << 8;
+            parser->last_stream_id |= ch << 8;
             state = sw_last_stream_id_4;
             break;
 
         case sw_last_stream_id_4:
-            parser->stream_id |= ch;
+            parser->last_stream_id |= ch;
             state = sw_error;
             break;
 
@@ -3559,7 +3557,7 @@ ngx_http_proxy_v2_parse_goaway(ngx_http_proxy_v2_parser_t *parser, ngx_buf_t *b,
 
     ngx_log_debug2(NGX_LOG_DEBUG_HTTP, log, 0,
                    "http proxy goaway: %ui, stream %ui",
-                   parser->error, parser->stream_id);
+                   parser->error, parser->last_stream_id);
 
     parser->state = ngx_http_proxy_v2_st_start;
 
