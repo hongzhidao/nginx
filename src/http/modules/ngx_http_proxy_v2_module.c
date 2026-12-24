@@ -38,6 +38,7 @@ typedef struct {
     u_char                         flags;
     u_char                         padding;
     unsigned                       continuation:1;
+    unsigned                       end_stream:1;
 
     ngx_uint_t                     frame_state;
     ngx_uint_t                     error;
@@ -123,7 +124,6 @@ struct ngx_http_proxy_v2_stream_s {
 
     unsigned                       headers_queued:1;
     unsigned                       out_closed:1;
-    unsigned                       end_stream:1;
     unsigned                       done:1;
     unsigned                       rst_received:1;
 };
@@ -2028,14 +2028,6 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
             continue;
         }
 
-        /* END_STREAM is on HEADERS, even if CONTINUATION frames follow. */
-
-        if (s && parser->type == NGX_HTTP_V2_HEADERS_FRAME
-            && (parser->flags & NGX_HTTP_V2_END_STREAM_FLAG))
-        {
-            s->end_stream = 1;
-        }
-
         /* headers */
 
         for ( ;; ) {
@@ -2151,7 +2143,7 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
                                "http proxy header done");
 
                 if (u->headers_in.status_n == NGX_HTTP_EARLY_HINTS) {
-                    if (s && s->end_stream) {
+                    if (s && parser->end_stream) {
                         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                                       "upstream prematurely closed stream");
                         return NGX_HTTP_UPSTREAM_INVALID_HEADER;
@@ -2162,7 +2154,7 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
                 }
 
                 if (s) {
-                    s->done = s->end_stream;
+                    s->done = parser->end_stream;
                 }
 
                 return NGX_OK;
@@ -2213,7 +2205,7 @@ ngx_http_proxy_v2_filter_init(void *data)
         s->length = u->headers_in.content_length_n;
     }
 
-    if (s->end_stream) {
+    if (s->done) {
 
         if (s->length > 0) {
             ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
@@ -2596,12 +2588,6 @@ ngx_http_proxy_v2_process_frames(ngx_http_request_t *r,
         if (parser->type == NGX_HTTP_V2_HEADERS_FRAME
             || parser->type == NGX_HTTP_V2_CONTINUATION_FRAME)
         {
-            if (parser->type == NGX_HTTP_V2_HEADERS_FRAME
-                && (parser->flags & NGX_HTTP_V2_END_STREAM_FLAG))
-            {
-                s->end_stream = 1;
-            }
-
             for ( ;; ) {
 
                 rc = ngx_http_proxy_v2_parse_header(r, ctx, parser, b);
@@ -2646,7 +2632,7 @@ ngx_http_proxy_v2_process_frames(ngx_http_request_t *r,
                     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                                    "http proxy trailer done");
 
-                    if (s->end_stream) {
+                    if (parser->end_stream) {
                         s->done = 1;
                         break;
                     }
@@ -2736,7 +2722,7 @@ ngx_http_proxy_v2_process_frames(ngx_http_request_t *r,
             return NGX_AGAIN;
         }
 
-        if (parser->flags & NGX_HTTP_V2_END_STREAM_FLAG) {
+        if (parser->end_stream) {
             s->done = 1;
         }
     }
@@ -2827,6 +2813,15 @@ ngx_http_proxy_v2_parse_frame(ngx_http_proxy_v2_parser_t *parser, ngx_buf_t *b,
                               "upstream sent unexpected http2 frame: %d",
                               parser->type);
                 return NGX_ERROR;
+            }
+
+            /* END_STREAM is on HEADERS even if CONTINUATION follows. */
+
+            if (parser->type != NGX_HTTP_V2_CONTINUATION_FRAME) {
+                parser->end_stream =
+                       (parser->type == NGX_HTTP_V2_HEADERS_FRAME
+                        || parser->type == NGX_HTTP_V2_DATA_FRAME)
+                       && (parser->flags & NGX_HTTP_V2_END_STREAM_FLAG);
             }
 
             if (parser->type == NGX_HTTP_V2_HEADERS_FRAME
