@@ -12,6 +12,7 @@
 
 
 #define NGX_HTTP_PROXY_V2_READ_BUFFER_SIZE      65536
+#define NGX_HTTP_PROXY_V2_READ_FRAMES           256
 #define NGX_HTTP_PROXY_V2_CONTROL_PAYLOAD_SIZE  8  /* PING */
 
 
@@ -2077,7 +2078,7 @@ ngx_http_proxy_v2_dispatch(ngx_http_proxy_v2_conn_t *h2c)
     ssize_t                      n;
     ngx_buf_t                   *b;
     ngx_int_t                    rc;
-    ngx_uint_t                   sid;
+    ngx_uint_t                   sid, frames;
     ngx_connection_t            *pc;
     ngx_http_proxy_v2_parser_t  *parser;
     ngx_http_proxy_v2_stream_t  *s;
@@ -2085,9 +2086,19 @@ ngx_http_proxy_v2_dispatch(ngx_http_proxy_v2_conn_t *h2c)
     pc = h2c->connection;
     b = &h2c->buffer;
     parser = &h2c->parser;
+    frames = 0;
 
     for ( ;; ) {
         if (parser->state == ngx_http_proxy_v2_st_start) {
+            if (frames == NGX_HTTP_PROXY_V2_READ_FRAMES) {
+                /* Let posted stream events drain their input first. */
+                if (ngx_http_proxy_v2_read_ready(h2c)) {
+                    ngx_post_event(pc->read, &ngx_posted_next_events);
+                }
+
+                return NGX_OK;
+            }
+
             rc = ngx_http_proxy_v2_parse_frame(parser, b, pc->log);
 
             if (rc == NGX_AGAIN) {
@@ -2098,6 +2109,7 @@ ngx_http_proxy_v2_dispatch(ngx_http_proxy_v2_conn_t *h2c)
                 return rc;
             }
 
+            frames++;
             sid = parser->stream_id;
 
             if (sid && (!(sid & 1) || sid >= h2c->next_stream_id)) {
