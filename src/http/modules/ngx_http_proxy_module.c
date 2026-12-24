@@ -2360,9 +2360,13 @@ ngx_http_proxy_chunked_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
 
         if (rc == NGX_AGAIN) {
 
-            /* set p->length, minimal amount of data we want to see */
+            /*
+             * Deliver the rest of this chunk without waiting for the
+             * next one.  The parser's length includes the final chunk.
+             */
 
-            p->length = ctx->chunked.length;
+            p->length = ctx->chunked.size ? ctx->chunked.size
+                                          : ctx->chunked.length;
 
             break;
         }
