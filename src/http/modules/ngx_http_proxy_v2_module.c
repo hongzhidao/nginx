@@ -16,17 +16,9 @@
 
 
 typedef enum {
-    ngx_http_proxy_v2_st_start = 0,
-    ngx_http_proxy_v2_st_length_2,
-    ngx_http_proxy_v2_st_length_3,
-    ngx_http_proxy_v2_st_type,
-    ngx_http_proxy_v2_st_flags,
-    ngx_http_proxy_v2_st_stream_id,
-    ngx_http_proxy_v2_st_stream_id_2,
-    ngx_http_proxy_v2_st_stream_id_3,
-    ngx_http_proxy_v2_st_stream_id_4,
-    ngx_http_proxy_v2_st_header,
-    ngx_http_proxy_v2_st_payload
+    ngx_http_proxy_v2_st_start = 0,  /* waiting for a frame header */
+    ngx_http_proxy_v2_st_header,     /* frame header decoded */
+    ngx_http_proxy_v2_st_payload     /* processing the payload */
 } ngx_http_proxy_v2_state_e;
 
 
@@ -2081,12 +2073,6 @@ ngx_http_proxy_v2_dispatch(ngx_http_proxy_v2_stream_t *s)
 
     for ( ;; ) {
         if (parser->state == ngx_http_proxy_v2_st_start) {
-            /* Keep the wire header for the response header buffer. */
-
-            if (b->last - b->pos < NGX_HTTP_V2_FRAME_HEADER_SIZE) {
-                goto read;
-            }
-
             rc = ngx_http_proxy_v2_parse_frame(parser, b, pc->log);
 
             if (rc == NGX_AGAIN) {
@@ -2882,123 +2868,62 @@ static ngx_int_t
 ngx_http_proxy_v2_parse_frame(ngx_http_proxy_v2_parser_t *parser, ngx_buf_t *b,
     ngx_log_t *log)
 {
-    u_char                     ch, *p;
-    ngx_http_proxy_v2_state_e  state;
+    uint32_t    head;
+    ngx_uint_t  sid;
 
-    state = parser->state;
-
-    for (p = b->pos; p < b->last; p++) {
-        ch = *p;
-
-#if 0
-        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, log, 0,
-                       "http proxy frame byte: %02Xd, s:%d", ch, state);
-#endif
-
-        switch (state) {
-
-        case ngx_http_proxy_v2_st_start:
-            parser->rest = ch << 16;
-            state = ngx_http_proxy_v2_st_length_2;
-            break;
-
-        case ngx_http_proxy_v2_st_length_2:
-            parser->rest |= ch << 8;
-            state = ngx_http_proxy_v2_st_length_3;
-            break;
-
-        case ngx_http_proxy_v2_st_length_3:
-            parser->rest |= ch;
-
-            if (parser->rest > NGX_HTTP_V2_DEFAULT_FRAME_SIZE) {
-                ngx_log_error(NGX_LOG_ERR, log, 0,
-                              "upstream sent too large http2 frame: %uz",
-                              parser->rest);
-                return NGX_DECLINED;
-            }
-
-            state = ngx_http_proxy_v2_st_type;
-            break;
-
-        case ngx_http_proxy_v2_st_type:
-            parser->type = ch;
-            state = ngx_http_proxy_v2_st_flags;
-            break;
-
-        case ngx_http_proxy_v2_st_flags:
-            parser->flags = ch;
-            state = ngx_http_proxy_v2_st_stream_id;
-            break;
-
-        case ngx_http_proxy_v2_st_stream_id:
-            parser->stream_id = (ch & 0x7f) << 24;
-            state = ngx_http_proxy_v2_st_stream_id_2;
-            break;
-
-        case ngx_http_proxy_v2_st_stream_id_2:
-            parser->stream_id |= ch << 16;
-            state = ngx_http_proxy_v2_st_stream_id_3;
-            break;
-
-        case ngx_http_proxy_v2_st_stream_id_3:
-            parser->stream_id |= ch << 8;
-            state = ngx_http_proxy_v2_st_stream_id_4;
-            break;
-
-        case ngx_http_proxy_v2_st_stream_id_4:
-            parser->stream_id |= ch;
-
-            ngx_log_debug4(NGX_LOG_DEBUG_HTTP, log, 0,
-                           "http proxy frame: %d, len: %uz, f:%d, i:%ui",
-                           parser->type, parser->rest, parser->flags,
-                           parser->stream_id);
-
-            /* A header block cannot be interleaved with other frames. */
-
-            if ((parser->type == NGX_HTTP_V2_CONTINUATION_FRAME)
-                != parser->continuation)
-            {
-                ngx_log_error(NGX_LOG_ERR, log, 0,
-                              "upstream sent unexpected http2 frame: %d",
-                              parser->type);
-                return NGX_DECLINED;
-            }
-
-            /* END_STREAM is on HEADERS even if CONTINUATION follows. */
-
-            if (parser->type != NGX_HTTP_V2_CONTINUATION_FRAME) {
-                parser->end_stream =
-                       (parser->type == NGX_HTTP_V2_HEADERS_FRAME
-                        || parser->type == NGX_HTTP_V2_DATA_FRAME)
-                       && (parser->flags & NGX_HTTP_V2_END_STREAM_FLAG);
-            }
-
-            if (parser->type == NGX_HTTP_V2_HEADERS_FRAME
-                || parser->type == NGX_HTTP_V2_CONTINUATION_FRAME)
-            {
-                parser->continuation =
-                                !(parser->flags & NGX_HTTP_V2_END_HEADERS_FLAG);
-            }
-
-            b->pos = p + 1;
-
-            parser->state = ngx_http_proxy_v2_st_header;
-            parser->frame_state = 0;
-            parser->padding = 0;
-
-            return NGX_OK;
-
-        /* suppress warning */
-        case ngx_http_proxy_v2_st_header:
-        case ngx_http_proxy_v2_st_payload:
-            break;
-        }
+    if (b->last - b->pos < NGX_HTTP_V2_FRAME_HEADER_SIZE) {
+        return NGX_AGAIN;
     }
 
-    b->pos = p;
-    parser->state = state;
+    head = ngx_http_v2_parse_uint32(b->pos);
+    parser->rest = ngx_http_v2_parse_length(head);
+    parser->type = ngx_http_v2_parse_type(head);
+    parser->flags = b->pos[4];
+    sid = ngx_http_v2_parse_sid(b->pos + 5);
 
-    return NGX_AGAIN;
+    ngx_log_debug4(NGX_LOG_DEBUG_HTTP, log, 0,
+                   "http proxy frame: %d, len: %uz, f:%d, i:%ui",
+                   parser->type, parser->rest, parser->flags, sid);
+
+    if (parser->rest > NGX_HTTP_V2_DEFAULT_FRAME_SIZE) {
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "upstream sent too large http2 frame: %uz", parser->rest);
+        return NGX_DECLINED;
+    }
+
+    /* A header block cannot be interleaved with other frames. */
+
+    if ((parser->type == NGX_HTTP_V2_CONTINUATION_FRAME)
+        != parser->continuation)
+    {
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "upstream sent unexpected http2 frame: %d", parser->type);
+        return NGX_DECLINED;
+    }
+
+    /* END_STREAM is on HEADERS, even if CONTINUATION frames follow. */
+
+    if (parser->type != NGX_HTTP_V2_CONTINUATION_FRAME) {
+        parser->end_stream = (parser->type == NGX_HTTP_V2_HEADERS_FRAME
+                              || parser->type == NGX_HTTP_V2_DATA_FRAME)
+                             && (parser->flags & NGX_HTTP_V2_END_STREAM_FLAG);
+    }
+
+    /* Track the next frame even when the current stream is discarded. */
+
+    if (parser->type == NGX_HTTP_V2_HEADERS_FRAME
+        || parser->type == NGX_HTTP_V2_CONTINUATION_FRAME)
+    {
+        parser->continuation = !(parser->flags & NGX_HTTP_V2_END_HEADERS_FLAG);
+    }
+
+    b->pos += NGX_HTTP_V2_FRAME_HEADER_SIZE;
+    parser->stream_id = sid;
+    parser->state = ngx_http_proxy_v2_st_header;
+    parser->frame_state = 0;
+    parser->padding = 0;
+
+    return NGX_OK;
 }
 
 
