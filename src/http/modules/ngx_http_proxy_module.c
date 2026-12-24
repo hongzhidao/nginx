@@ -428,7 +428,7 @@ static ngx_command_t  ngx_http_proxy_commands[] = {
       NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
       ngx_http_set_complex_value_size_slot,
       NGX_HTTP_LOC_CONF_OFFSET,
-      offsetof(ngx_http_proxy_loc_conf_t, upstream.limit_rate),
+      offsetof(ngx_http_proxy_loc_conf_t, limit_rate),
       NULL },
 
 #if (NGX_HTTP_CACHE)
@@ -3599,7 +3599,6 @@ ngx_http_proxy_create_loc_conf(ngx_conf_t *cf)
 
     conf->upstream.send_lowat = NGX_CONF_UNSET_SIZE;
     conf->upstream.buffer_size = NGX_CONF_UNSET_SIZE;
-    conf->upstream.limit_rate = NGX_CONF_UNSET_PTR;
 
     conf->upstream.busy_buffers_size_conf = NGX_CONF_UNSET_SIZE;
     conf->upstream.max_temp_file_size_conf = NGX_CONF_UNSET_SIZE;
@@ -3644,12 +3643,12 @@ ngx_http_proxy_create_loc_conf(ngx_conf_t *cf)
 
     /* the hardcoded values */
     conf->upstream.cyclic_temp_file = 0;
-    conf->upstream.change_buffering = 1;
     conf->upstream.pass_early_hints = 1;
 
     conf->headers_source = NGX_CONF_UNSET_PTR;
 
     conf->method = NGX_CONF_UNSET_PTR;
+    conf->limit_rate = NGX_CONF_UNSET_PTR;
 
     conf->redirect = NGX_CONF_UNSET;
 
@@ -3750,9 +3749,6 @@ ngx_http_proxy_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_size_value(conf->upstream.buffer_size,
                               prev->upstream.buffer_size,
                               (size_t) ngx_pagesize);
-
-    ngx_conf_merge_ptr_value(conf->upstream.limit_rate,
-                              prev->upstream.limit_rate, NULL);
 
     ngx_conf_merge_bufs_value(conf->upstream.bufs, prev->upstream.bufs,
                               8, ngx_pagesize);
@@ -4074,6 +4070,18 @@ ngx_http_proxy_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 
     ngx_conf_merge_uint_value(conf->http_version, prev->http_version,
                               NGX_HTTP_VERSION_11);
+
+    /* Keep the configured rate for children using HTTP/1.x. */
+
+    ngx_conf_merge_ptr_value(conf->limit_rate, prev->limit_rate, NULL);
+
+    if (conf->http_version == NGX_HTTP_VERSION_20) {
+        conf->upstream.preserve_output = 1;
+
+    } else {
+        conf->upstream.change_buffering = 1;
+        conf->upstream.limit_rate = conf->limit_rate;
+    }
 
     ngx_conf_merge_uint_value(conf->headers_hash_max_size,
                               prev->headers_hash_max_size, 512);
