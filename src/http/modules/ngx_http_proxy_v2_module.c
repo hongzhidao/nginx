@@ -2893,8 +2893,8 @@ ngx_http_proxy_v2_parse_frame(ngx_http_proxy_v2_parser_t *parser, ngx_buf_t *b,
 
     /* A header block cannot be interleaved with other frames. */
 
-    if ((parser->type == NGX_HTTP_V2_CONTINUATION_FRAME)
-        != parser->continuation)
+    if ((parser->type == NGX_HTTP_V2_CONTINUATION_FRAME) != parser->continuation
+        || (parser->continuation && sid != parser->stream_id))
     {
         ngx_log_error(NGX_LOG_ERR, log, 0,
                       "upstream sent unexpected http2 frame: %d", parser->type);
