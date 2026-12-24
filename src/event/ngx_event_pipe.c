@@ -28,6 +28,10 @@ ngx_event_pipe(ngx_event_pipe_t *p, ngx_int_t do_write)
     ngx_uint_t    flags;
     ngx_event_t  *rev, *wev;
 
+    if (p->read_input && p->upstream && p->upstream->error) {
+        return NGX_ABORT;
+    }
+
     for ( ;; ) {
         if (do_write) {
             p->log->action = "sending to client";
@@ -57,6 +61,10 @@ ngx_event_pipe(ngx_event_pipe_t *p, ngx_int_t do_write)
         }
 
         do_write = 1;
+    }
+
+    if (p->upstream && p->update_window && p->update_window(p) != NGX_OK) {
+        return NGX_ABORT;
     }
 
     if (p->upstream
@@ -141,6 +149,32 @@ ngx_event_pipe_read_upstream(ngx_event_pipe_t *p)
 
     ngx_log_debug1(NGX_LOG_DEBUG_EVENT, p->log, 0,
                    "pipe read upstream: %d", p->upstream->read->ready);
+
+    if (p->read_input) {
+        rc = p->read_input(p);
+        if (rc == NGX_ERROR) {
+            return NGX_ABORT;
+        }
+
+        /* Give downstream a chance to recycle new input before spilling. */
+
+        if (rc == NGX_BUSY && !p->read && !p->cacheable && p->in) {
+            if (ngx_event_pipe_downstream_ready(p)) {
+                p->upstream_blocked = 1;
+
+            } else if (p->temp_file->offset < p->max_temp_file_size) {
+                rc = ngx_event_pipe_write_chain_to_temp_file(p);
+                if (rc != NGX_OK) {
+                    return rc;
+                }
+
+                /* A synchronous write freed space for pending input. */
+                p->read = 1;
+            }
+        }
+
+        goto done;
+    }
 
     for ( ;; ) {
 
@@ -469,6 +503,8 @@ ngx_event_pipe_read_upstream(ngx_event_pipe_t *p)
             }
         }
     }
+
+done:
 
     if (p->cacheable && (p->in || p->buf_to_file)) {
 
