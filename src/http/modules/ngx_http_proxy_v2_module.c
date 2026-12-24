@@ -179,6 +179,8 @@ static ngx_int_t ngx_http_proxy_v2_send_output_queue(
 static void ngx_http_proxy_v2_recycle_output(ngx_http_proxy_v2_conn_t *h2c,
     ngx_chain_t *rest);
 static ngx_int_t ngx_http_proxy_v2_process_header(ngx_http_request_t *r);
+static ngx_int_t ngx_http_proxy_v2_process_header_block(ngx_http_request_t *r,
+    ngx_http_proxy_v2_parser_t *parser, ngx_buf_t *b);
 static ngx_int_t ngx_http_proxy_v2_filter_init(void *data);
 static ngx_int_t ngx_http_proxy_v2_non_buffered_filter(void *data,
     ssize_t bytes);
@@ -1924,23 +1926,17 @@ ngx_http_proxy_v2_recycle_output(ngx_http_proxy_v2_conn_t *h2c,
 static ngx_int_t
 ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
 {
-    u_char                         *pos;
-    ngx_str_t                      *status_line;
-    ngx_int_t                       rc, status;
-    ngx_buf_t                      *b;
-    ngx_table_elt_t                *h;
-    ngx_http_upstream_t            *u;
-    ngx_http_proxy_v2_ctx_t        *ctx;
-    ngx_http_proxy_v2_parser_t     *parser;
-    ngx_http_proxy_v2_stream_t     *s;
-    ngx_http_upstream_header_t     *hh;
-    ngx_http_upstream_main_conf_t  *umcf;
+    u_char                      *pos;
+    ngx_int_t                    rc;
+    ngx_buf_t                   *b;
+    ngx_http_proxy_v2_ctx_t     *ctx;
+    ngx_http_proxy_v2_parser_t  *parser;
+    ngx_http_proxy_v2_stream_t  *s;
 #if (NGX_HTTP_CACHE)
-    ngx_http_proxy_v2_parser_t      cached;
+    ngx_http_proxy_v2_parser_t   cached;
 #endif
 
-    u = r->upstream;
-    b = &u->buffer;
+    b = &r->upstream->buffer;
     pos = b->pos;
 
     ngx_log_debug4(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
@@ -1949,23 +1945,19 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
                    b->pos, b->last - b->pos > 256 ? "..." : "",
                    b->last - b->pos);
 
-    ctx = ngx_http_get_module_ctx(r, ngx_http_proxy_v2_module);
-
 #if (NGX_HTTP_CACHE)
     if (r->cached) {
         /* The cache supplies the entire header block in one call. */
-        s = NULL;
         ngx_memzero(&cached, sizeof(ngx_http_proxy_v2_parser_t));
         parser = &cached;
+        s = NULL;
 
     } else
 #endif
     {
-        s = (ngx_http_proxy_v2_stream_t *) u->connection;
+        s = (ngx_http_proxy_v2_stream_t *) r->upstream->connection;
         parser = &s->h2c->parser;
     }
-
-    umcf = ngx_http_get_module_main_conf(r, ngx_http_upstream_module);
 
     for ( ;; ) {
 
@@ -2041,152 +2033,176 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
             continue;
         }
 
-        /* headers */
+        rc = ngx_http_proxy_v2_process_header_block(r, parser, b);
 
-        for ( ;; ) {
+        if (rc == NGX_DONE) {
+            continue;
+        }
 
-            rc = ngx_http_proxy_v2_parse_header(r, ctx, parser, b);
-
-            if (rc == NGX_AGAIN) {
-                return NGX_AGAIN;
+        if (rc == NGX_HTTP_UPSTREAM_EARLY_HINTS) {
+            if (parser->end_stream) {
+                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                              "upstream prematurely closed stream");
+                return NGX_HTTP_UPSTREAM_INVALID_HEADER;
             }
 
-            if (rc == NGX_DONE) {
-                break;
-            }
+            ctx = ngx_http_get_module_ctx(r, ngx_http_proxy_v2_module);
+            ctx->status = 0;
+        }
 
-            if (rc == NGX_OK) {
+        if (s && rc == NGX_OK && parser->end_stream) {
+            s->done = 1;
 
-                /* a header line has been parsed successfully */
+            /* A header-only response may leave unread frames. */
+            s->connection.close = (b->pos != b->last);
+        }
 
-                ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                               "http proxy header: \"%V: %V\"",
-                               &ctx->name, &ctx->value);
+        return rc;
+    }
+}
 
-                if (ctx->name.len && ctx->name.data[0] == ':') {
 
-                    if (ctx->name.len != sizeof(":status") - 1
-                        || ngx_strncmp(ctx->name.data, ":status",
-                                       sizeof(":status") - 1)
-                           != 0)
-                    {
-                        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                                      "upstream sent invalid header \"%V: %V\"",
-                                      &ctx->name, &ctx->value);
-                        return NGX_HTTP_UPSTREAM_INVALID_HEADER;
-                    }
+static ngx_int_t
+ngx_http_proxy_v2_process_header_block(ngx_http_request_t *r,
+    ngx_http_proxy_v2_parser_t *parser, ngx_buf_t *b)
+{
+    ngx_str_t                      *status_line;
+    ngx_int_t                       rc, status;
+    ngx_table_elt_t                *h;
+    ngx_http_upstream_t            *u;
+    ngx_http_proxy_v2_ctx_t        *ctx;
+    ngx_http_upstream_header_t     *hh;
+    ngx_http_upstream_main_conf_t  *umcf;
 
-                    if (ctx->status) {
-                        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                                      "upstream sent duplicate :status header");
-                        return NGX_HTTP_UPSTREAM_INVALID_HEADER;
-                    }
+    u = r->upstream;
 
-                    status_line = &ctx->value;
+    ctx = ngx_http_get_module_ctx(r, ngx_http_proxy_v2_module);
+    umcf = ngx_http_get_module_main_conf(r, ngx_http_upstream_module);
 
-                    if (status_line->len != 3) {
-                        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                                      "upstream sent invalid :status \"%V\"",
-                                      status_line);
-                        return NGX_HTTP_UPSTREAM_INVALID_HEADER;
-                    }
+    for ( ;; ) {
 
-                    status = ngx_atoi(status_line->data, 3);
+        rc = ngx_http_proxy_v2_parse_header(r, ctx, parser, b);
 
-                    if (status == NGX_ERROR) {
-                        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                                      "upstream sent invalid :status \"%V\"",
-                                      status_line);
-                        return NGX_HTTP_UPSTREAM_INVALID_HEADER;
-                    }
+        if (rc == NGX_AGAIN || rc == NGX_DONE) {
+            return rc;
+        }
 
-                    if (status < NGX_HTTP_OK && status != NGX_HTTP_EARLY_HINTS)
-                    {
-                        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                                      "upstream sent unexpected :status \"%V\"",
-                                      status_line);
-                        return NGX_HTTP_UPSTREAM_INVALID_HEADER;
-                    }
+        if (rc == NGX_OK) {
 
-                    u->headers_in.status_n = status;
+            /* a header line has been parsed successfully */
 
-                    if (u->state && u->state->status == 0) {
-                        u->state->status = status;
-                    }
+            ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                           "http proxy header: \"%V: %V\"",
+                           &ctx->name, &ctx->value);
 
-                    ctx->status = 1;
+            if (ctx->name.len && ctx->name.data[0] == ':') {
 
-                    continue;
-
-                } else if (!ctx->status) {
+                if (ctx->name.len != sizeof(":status") - 1
+                    || ngx_strncmp(ctx->name.data, ":status",
+                                   sizeof(":status") - 1)
+                       != 0)
+                {
                     ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                                  "upstream sent no :status header");
+                                  "upstream sent invalid header \"%V: %V\"",
+                                  &ctx->name, &ctx->value);
                     return NGX_HTTP_UPSTREAM_INVALID_HEADER;
                 }
 
-                h = ngx_list_push(&u->headers_in.headers);
-                if (h == NULL) {
-                    return NGX_ERROR;
+                if (ctx->status) {
+                    ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                                  "upstream sent duplicate :status header");
+                    return NGX_HTTP_UPSTREAM_INVALID_HEADER;
                 }
 
-                h->key = ctx->name;
-                h->value = ctx->value;
-                h->lowcase_key = h->key.data;
-                h->hash = ngx_hash_key(h->key.data, h->key.len);
+                status_line = &ctx->value;
 
-                if (u->headers_in.status_n == NGX_HTTP_EARLY_HINTS) {
-                    continue;
+                if (status_line->len != 3) {
+                    ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                                  "upstream sent invalid :status \"%V\"",
+                                  status_line);
+                    return NGX_HTTP_UPSTREAM_INVALID_HEADER;
                 }
 
-                hh = ngx_hash_find(&umcf->headers_in_hash, h->hash,
-                                   h->lowcase_key, h->key.len);
+                status = ngx_atoi(status_line->data, 3);
 
-                if (hh) {
-                    rc = hh->handler(r, h, hh->offset);
-
-                    if (rc != NGX_OK) {
-                        return rc;
-                    }
+                if (status == NGX_ERROR) {
+                    ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                                  "upstream sent invalid :status \"%V\"",
+                                  status_line);
+                    return NGX_HTTP_UPSTREAM_INVALID_HEADER;
                 }
 
+                if (status < NGX_HTTP_OK && status != NGX_HTTP_EARLY_HINTS) {
+                    ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                                  "upstream sent unexpected :status \"%V\"",
+                                  status_line);
+                    return NGX_HTTP_UPSTREAM_INVALID_HEADER;
+                }
+
+                u->headers_in.status_n = status;
+
+                if (u->state && u->state->status == 0) {
+                    u->state->status = status;
+                }
+
+                ctx->status = 1;
+
+                continue;
+
+            } else if (!ctx->status) {
+                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                              "upstream sent no :status header");
+                return NGX_HTTP_UPSTREAM_INVALID_HEADER;
+            }
+
+            h = ngx_list_push(&u->headers_in.headers);
+            if (h == NULL) {
+                return NGX_ERROR;
+            }
+
+            h->key = ctx->name;
+            h->value = ctx->value;
+            h->lowcase_key = h->key.data;
+            h->hash = ngx_hash_key(h->key.data, h->key.len);
+
+            if (u->headers_in.status_n == NGX_HTTP_EARLY_HINTS) {
                 continue;
             }
 
-            if (rc == NGX_HTTP_PARSE_HEADER_DONE) {
+            hh = ngx_hash_find(&umcf->headers_in_hash, h->hash,
+                               h->lowcase_key, h->key.len);
 
-                /* a whole header has been parsed successfully */
+            if (hh) {
+                rc = hh->handler(r, h, hh->offset);
 
-                ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                               "http proxy header done");
-
-                if (u->headers_in.status_n == NGX_HTTP_EARLY_HINTS) {
-                    if (parser->end_stream) {
-                        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                                      "upstream prematurely closed stream");
-                        return NGX_HTTP_UPSTREAM_INVALID_HEADER;
-                    }
-
-                    ctx->status = 0;
-                    return NGX_HTTP_UPSTREAM_EARLY_HINTS;
+                if (rc != NGX_OK) {
+                    return rc;
                 }
-
-                if (s && parser->end_stream) {
-                    s->done = 1;
-
-                    /* A header-only response may leave unread frames. */
-                    s->connection.close = (b->pos != b->last);
-                }
-
-                return NGX_OK;
             }
 
-            /* there was error while a header line parsing */
-
-            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                          "upstream sent invalid header");
-
-            return NGX_HTTP_UPSTREAM_INVALID_HEADER;
+            continue;
         }
+
+        if (rc == NGX_HTTP_PARSE_HEADER_DONE) {
+
+            /* a whole header has been parsed successfully */
+
+            ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                           "http proxy header done");
+
+            if (u->headers_in.status_n == NGX_HTTP_EARLY_HINTS) {
+                return NGX_HTTP_UPSTREAM_EARLY_HINTS;
+            }
+
+            return NGX_OK;
+        }
+
+        /* there was error while a header line parsing */
+
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "upstream sent invalid header");
+
+        return NGX_HTTP_UPSTREAM_INVALID_HEADER;
     }
 }
 
