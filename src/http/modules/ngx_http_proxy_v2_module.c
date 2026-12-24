@@ -1170,7 +1170,9 @@ ngx_http_proxy_v2_body_output_filter(void *data, ngx_chain_t *in)
 
     in = ctx->in;
 
-    while (in && limit > 0) {
+    /* An empty END_STREAM does not need flow control credit. */
+
+    while (in && (limit || ngx_buf_special(in->buf))) {
 
         ngx_log_debug7(NGX_LOG_DEBUG_EVENT, r->connection->log, 0,
                        "http proxy output in  l:%d f:%d %p, pos %p, size: %z "
