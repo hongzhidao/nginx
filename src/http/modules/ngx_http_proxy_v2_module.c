@@ -3934,19 +3934,9 @@ ngx_http_proxy_v2_parse_goaway(ngx_http_proxy_v2_parser_t *parser, ngx_buf_t *b,
 
     if (state == sw_start) {
 
-        if (parser->stream_id) {
+        if (parser->stream_id || parser->rest < 8) {
             ngx_log_error(NGX_LOG_ERR, log, 0,
-                          "upstream sent goaway frame "
-                          "with non-zero stream id: %ui",
-                          parser->stream_id);
-            return NGX_DECLINED;
-        }
-
-        if (parser->rest < 8) {
-            ngx_log_error(NGX_LOG_ERR, log, 0,
-                          "upstream sent goaway frame "
-                          "with invalid length: %uz",
-                          parser->rest);
+                          "upstream sent invalid goaway frame");
             return NGX_DECLINED;
         }
     }
@@ -4181,9 +4171,6 @@ ngx_http_proxy_v2_parse_settings(ngx_http_proxy_v2_conn_t *h2c, ngx_buf_t *b)
         }
 
         if (parser->flags & NGX_HTTP_V2_ACK_FLAG) {
-            ngx_log_debug0(NGX_LOG_DEBUG_HTTP, log, 0,
-                           "http proxy settings ack");
-
             if (parser->rest != 0) {
                 ngx_log_error(NGX_LOG_ERR, log, 0,
                               "upstream sent settings frame "
@@ -4191,6 +4178,9 @@ ngx_http_proxy_v2_parse_settings(ngx_http_proxy_v2_conn_t *h2c, ngx_buf_t *b)
                               parser->rest);
                 return NGX_DECLINED;
             }
+
+            ngx_log_debug0(NGX_LOG_DEBUG_HTTP, log, 0,
+                           "http proxy settings ack");
 
             parser->state = ngx_http_proxy_v2_st_start;
 
@@ -4355,19 +4345,9 @@ ngx_http_proxy_v2_parse_ping(ngx_http_proxy_v2_conn_t *h2c, ngx_buf_t *b)
 
     if (state == sw_start) {
 
-        if (parser->stream_id) {
+        if (parser->stream_id || parser->rest != 8) {
             ngx_log_error(NGX_LOG_ERR, log, 0,
-                          "upstream sent ping frame "
-                          "with non-zero stream id: %ui",
-                          parser->stream_id);
-            return NGX_DECLINED;
-        }
-
-        if (parser->rest != 8) {
-            ngx_log_error(NGX_LOG_ERR, log, 0,
-                          "upstream sent ping frame "
-                          "with invalid length: %uz",
-                          parser->rest);
+                          "upstream sent invalid ping frame");
             return NGX_DECLINED;
         }
 
@@ -4418,14 +4398,14 @@ ngx_http_proxy_v2_send_settings_ack(ngx_http_proxy_v2_conn_t *h2c)
 {
     u_char  *p;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, h2c->connection->log, 0,
-                   "http proxy send settings ack");
-
     if (h2c->free == NULL && h2c->settings++ > 1000) {
         ngx_log_error(NGX_LOG_ERR, h2c->connection->log, 0,
                       "upstream sent too many settings frames");
         return NGX_DECLINED;
     }
+
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, h2c->connection->log, 0,
+                   "http proxy send settings ack");
 
     p = ngx_http_proxy_v2_queue_control_frame(h2c, NGX_HTTP_V2_SETTINGS_FRAME,
                                               NGX_HTTP_V2_ACK_FLAG, 0, 0);
@@ -4439,14 +4419,14 @@ ngx_http_proxy_v2_send_ping_ack(ngx_http_proxy_v2_conn_t *h2c, u_char *data)
 {
     u_char  *p;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, h2c->connection->log, 0,
-                   "http proxy send ping ack");
-
     if (h2c->free == NULL && h2c->pings++ > 1000) {
         ngx_log_error(NGX_LOG_ERR, h2c->connection->log, 0,
                       "upstream sent too many ping frames");
         return NGX_DECLINED;
     }
+
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, h2c->connection->log, 0,
+                   "http proxy send ping ack");
 
     p = ngx_http_proxy_v2_queue_control_frame(h2c, NGX_HTTP_V2_PING_FRAME,
                                               NGX_HTTP_V2_ACK_FLAG, 0, 8);
