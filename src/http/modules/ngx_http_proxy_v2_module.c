@@ -112,7 +112,7 @@ typedef struct {
     ngx_chain_t                   *in;
     off_t                          length;
 
-    unsigned                       header_sent:1;
+    unsigned                       headers_queued:1;
     unsigned                       out_closed:1;
     unsigned                       end_stream:1;
     unsigned                       done:1;
@@ -147,6 +147,7 @@ static ngx_int_t ngx_http_proxy_v2_send_settings(ngx_http_proxy_v2_conn_t *h2c,
     size_t window);
 static ngx_int_t ngx_http_proxy_v2_body_output_filter(void *data,
     ngx_chain_t *in);
+static void ngx_http_proxy_v2_queue_headers(ngx_http_proxy_v2_stream_t *s);
 static ngx_inline ngx_uint_t ngx_http_proxy_v2_write_pending(
     ngx_http_proxy_v2_conn_t *h2c);
 static ngx_int_t ngx_http_proxy_v2_send_output_queue(
@@ -1301,7 +1302,7 @@ ngx_http_proxy_v2_body_output_filter(void *data, ngx_chain_t *in)
     ngx_http_request_t  *r = data;
 
     off_t                        file_pos, sent;
-    u_char                      *p, *pos, *start;
+    u_char                      *pos, *start;
     size_t                       len, limit;
     ngx_buf_t                   *b;
     ngx_int_t                    rc;
@@ -1336,35 +1337,11 @@ ngx_http_proxy_v2_body_output_filter(void *data, ngx_chain_t *in)
         }
     }
 
-    ll = h2c->last_out;
-
-    if (!s->header_sent) {
-        /* first buffer contains headers */
-
-        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                       "http proxy output header");
-
-        /*
-         * A retry can reuse the header buffer on a different stream.
-         * Set the stream id in HEADERS and CONTINUATION on each attempt.
-         */
-
-        b = s->in->buf;
-
-        for (p = b->pos; p < b->last; /* void */) {
-            len = ngx_http_v2_parse_length(ngx_http_v2_parse_uint32(p));
-            p = ngx_http_v2_write_sid(p + 5, s->node.key);
-            p += len;
-        }
-
-        *ll = s->in;
-        ll = &s->in->next;
-
-        s->in = s->in->next;
-        s->header_sent = 1;
-        s->out_closed = b->last_buf;
+    if (!s->headers_queued) {
+        ngx_http_proxy_v2_queue_headers(s);
     }
 
+    ll = h2c->last_out;
     f = NULL;
     last = 0;
 
@@ -1621,6 +1598,44 @@ done:
     }
 
     return rc;
+}
+
+
+static void
+ngx_http_proxy_v2_queue_headers(ngx_http_proxy_v2_stream_t *s)
+{
+    u_char                    *p;
+    size_t                     len;
+    ngx_buf_t                 *b;
+    ngx_chain_t               *cl;
+    ngx_http_proxy_v2_conn_t  *h2c;
+
+    h2c = s->h2c;
+    cl = s->in;
+    b = cl->buf;
+
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, h2c->connection->log, 0,
+                   "http proxy output header");
+
+    /*
+     * A retry can reuse the header buffer on a different stream.
+     * Set the stream id in HEADERS and CONTINUATION on each attempt.
+     */
+
+    for (p = b->pos; p < b->last; /* void */) {
+        len = ngx_http_v2_parse_length(ngx_http_v2_parse_uint32(p));
+        p = ngx_http_v2_write_sid(p + 5, s->node.key);
+        p += len;
+    }
+
+    s->in = cl->next;
+    cl->next = NULL;
+
+    *h2c->last_out = cl;
+    h2c->last_out = &cl->next;
+
+    s->headers_queued = 1;
+    s->out_closed = b->last_buf;
 }
 
 
