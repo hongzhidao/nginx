@@ -37,6 +37,9 @@ static void ngx_http_upstream_check_broken_connection(ngx_http_request_t *r,
     ngx_event_t *ev);
 static void ngx_http_upstream_connect(ngx_http_request_t *r,
     ngx_http_upstream_t *u);
+static ngx_int_t ngx_http_upstream_create_stream(ngx_http_request_t *r,
+    ngx_http_upstream_t *u);
+static void ngx_http_upstream_close_stream(ngx_http_upstream_t *u);
 static ngx_int_t ngx_http_upstream_reinit(ngx_http_request_t *r,
     ngx_http_upstream_t *u);
 static void ngx_http_upstream_send_request(ngx_http_request_t *r,
@@ -1749,6 +1752,65 @@ ngx_http_upstream_connect(ngx_http_request_t *r, ngx_http_upstream_t *u)
 }
 
 
+static ngx_int_t
+ngx_http_upstream_create_stream(ngx_http_request_t *r, ngx_http_upstream_t *u)
+{
+    ngx_connection_t  *c;
+
+    c = u->create_stream(r);
+    if (c == NULL) {
+        return NGX_ERROR;
+    }
+
+    c->data = r;
+    c->read->handler = ngx_http_upstream_handler;
+    c->write->handler = ngx_http_upstream_handler;
+
+    u->connection = c;
+    u->writer.connection = c;
+
+    if (u->peer.connection->write->timer_set) {
+        ngx_del_timer(u->peer.connection->write);
+    }
+
+    return NGX_OK;
+}
+
+
+static void
+ngx_http_upstream_close_stream(ngx_http_upstream_t *u)
+{
+    ngx_connection_t  *c;
+
+    c = u->connection;
+    u->connection = NULL;
+
+    if (c == NULL || c == u->peer.connection) {
+        return;
+    }
+
+    if (c->read->timer_set) {
+        ngx_del_timer(c->read);
+    }
+
+    if (c->write->timer_set) {
+        ngx_del_timer(c->write);
+    }
+
+    if (c->read->posted) {
+        ngx_delete_posted_event(c->read);
+    }
+
+    if (c->write->posted) {
+        ngx_delete_posted_event(c->write);
+    }
+
+    if (u->close_stream) {
+        u->close_stream(c);
+    }
+}
+
+
 #if (NGX_HTTP_SSL)
 
 static void
@@ -2169,9 +2231,8 @@ ngx_http_upstream_send_request(ngx_http_request_t *r, ngx_http_upstream_t *u,
     ngx_connection_t  *c, *pc;
 
     pc = u->peer.connection;
-    c = u->connection;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0,
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "http upstream send request");
 
     if (u->state->connect_time == (ngx_msec_t) -1) {
@@ -2182,6 +2243,16 @@ ngx_http_upstream_send_request(ngx_http_request_t *r, ngx_http_upstream_t *u,
         ngx_http_upstream_next(r, u, NGX_HTTP_UPSTREAM_FT_ERROR);
         return;
     }
+
+    if (!u->request_sent && u->create_stream
+        && ngx_http_upstream_create_stream(r, u) != NGX_OK)
+    {
+        ngx_http_upstream_finalize_request(r, u,
+                                           NGX_HTTP_INTERNAL_SERVER_ERROR);
+        return;
+    }
+
+    c = u->connection;
 
     c->log->action = "sending request to upstream";
 
@@ -4639,12 +4710,13 @@ ngx_http_upstream_next(ngx_http_request_t *r, ngx_http_upstream_t *u,
 
     u->state->response_time = ngx_current_msec - u->start_time;
 
-    if (u->peer.sockaddr) {
+    if (u->connection) {
+        u->state->bytes_sent = u->connection->sent;
+    }
 
-        if (u->connection) {
-            u->state->bytes_sent = u->connection->sent;
-            u->connection = NULL;
-        }
+    ngx_http_upstream_close_stream(u);
+
+    if (u->peer.sockaddr) {
 
         if (ft_type == NGX_HTTP_UPSTREAM_FT_HTTP_403
             || ft_type == NGX_HTTP_UPSTREAM_FT_HTTP_404)
@@ -4841,7 +4913,7 @@ ngx_http_upstream_finalize_request(ngx_http_request_t *r,
 
     u->finalize_request(r, rc);
 
-    u->connection = NULL;
+    ngx_http_upstream_close_stream(u);
 
     if (u->peer.free && u->peer.sockaddr) {
         u->peer.free(&u->peer, u->peer.data, u->peer_state);
