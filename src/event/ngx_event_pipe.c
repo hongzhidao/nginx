@@ -672,7 +672,13 @@ ngx_event_pipe_write_to_downstream(ngx_event_pipe_t *p)
 
         if (out == NULL) {
 
-            if (!flush) {
+            /*
+             * A downstream write event can unblock buffered output even
+             * if there is no new input and busy_size has not been reached.
+             * Give the output filter one chance to resume in this case.
+             */
+
+            if (!flush && (flushed || !downstream->buffered || !p->busy)) {
                 break;
             }
 
