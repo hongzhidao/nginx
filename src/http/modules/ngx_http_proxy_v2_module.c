@@ -173,6 +173,8 @@ static void ngx_http_proxy_v2_recycle_output(ngx_http_proxy_v2_conn_t *h2c,
 static ngx_int_t ngx_http_proxy_v2_process_header(ngx_http_request_t *r);
 static ngx_int_t ngx_http_proxy_v2_process_header_block(ngx_http_request_t *r,
     ngx_http_proxy_v2_parser_t *parser, ngx_buf_t *b);
+static ngx_int_t ngx_http_proxy_v2_process_trailers(ngx_http_request_t *r,
+    ngx_http_proxy_v2_parser_t *parser, ngx_buf_t *b);
 static ngx_int_t ngx_http_proxy_v2_filter_init(void *data);
 static ngx_int_t ngx_http_proxy_v2_non_buffered_filter(void *data,
     ssize_t bytes);
@@ -2072,6 +2074,60 @@ ngx_http_proxy_v2_process_header_block(ngx_http_request_t *r,
 
 
 static ngx_int_t
+ngx_http_proxy_v2_process_trailers(ngx_http_request_t *r,
+    ngx_http_proxy_v2_parser_t *parser, ngx_buf_t *b)
+{
+    ngx_int_t                 rc;
+    ngx_table_elt_t          *h;
+    ngx_http_proxy_v2_ctx_t  *ctx;
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_proxy_v2_module);
+
+    for ( ;; ) {
+        rc = ngx_http_proxy_v2_parse_header(r, ctx, parser, b);
+
+        if (rc == NGX_AGAIN || rc == NGX_DONE) {
+            return rc;
+        }
+
+        if (rc == NGX_HTTP_PARSE_HEADER_DONE) {
+            ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                           "http proxy trailer done");
+
+            return NGX_OK;
+        }
+
+        if (rc != NGX_OK) {
+            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                          "upstream sent invalid trailer");
+            return NGX_ERROR;
+        }
+
+        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "http proxy trailer: \"%V: %V\"",
+                       &ctx->name, &ctx->value);
+
+        if (ctx->name.len && ctx->name.data[0] == ':') {
+            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                          "upstream sent invalid trailer \"%V: %V\"",
+                          &ctx->name, &ctx->value);
+            return NGX_ERROR;
+        }
+
+        h = ngx_list_push(&r->upstream->headers_in.trailers);
+        if (h == NULL) {
+            return NGX_ERROR;
+        }
+
+        h->key = ctx->name;
+        h->value = ctx->value;
+        h->lowcase_key = h->key.data;
+        h->hash = ngx_hash_key(h->key.data, h->key.len);
+    }
+}
+
+
+static ngx_int_t
 ngx_http_proxy_v2_filter_init(void *data)
 {
     ngx_http_request_t          *r = data;
@@ -2447,14 +2503,9 @@ ngx_http_proxy_v2_process_frames(ngx_http_request_t *r,
     ngx_http_proxy_v2_stream_t *s, ngx_buf_t *b)
 {
     ngx_int_t                    rc;
-    ngx_table_elt_t             *h;
-    ngx_http_upstream_t         *u;
-    ngx_http_proxy_v2_ctx_t     *ctx;
     ngx_http_proxy_v2_conn_t    *h2c;
     ngx_http_proxy_v2_parser_t  *parser;
 
-    u = r->upstream;
-    ctx = ngx_http_get_module_ctx(r, ngx_http_proxy_v2_module);
     h2c = s->h2c;
     parser = &h2c->parser;
 
@@ -2582,74 +2633,25 @@ ngx_http_proxy_v2_process_frames(ngx_http_request_t *r,
         if (parser->type == NGX_HTTP_V2_HEADERS_FRAME
             || parser->type == NGX_HTTP_V2_CONTINUATION_FRAME)
         {
-            for ( ;; ) {
+            rc = ngx_http_proxy_v2_process_trailers(r, parser, b);
 
-                rc = ngx_http_proxy_v2_parse_header(r, ctx, parser, b);
-
-                if (rc == NGX_AGAIN) {
-                    return NGX_AGAIN;
-                }
-
-                if (rc == NGX_DONE) {
-                    break;
-                }
-
-                if (rc == NGX_OK) {
-
-                    /* a header line has been parsed successfully */
-
-                    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                                   "http proxy trailer: \"%V: %V\"",
-                                   &ctx->name, &ctx->value);
-
-                    if (ctx->name.len && ctx->name.data[0] == ':') {
-                        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                                      "upstream sent invalid "
-                                      "trailer \"%V: %V\"",
-                                      &ctx->name, &ctx->value);
-                        return NGX_ERROR;
-                    }
-
-                    h = ngx_list_push(&u->headers_in.trailers);
-                    if (h == NULL) {
-                        return NGX_ERROR;
-                    }
-
-                    h->key = ctx->name;
-                    h->value = ctx->value;
-                    h->lowcase_key = h->key.data;
-                    h->hash = ngx_hash_key(h->key.data, h->key.len);
-
-                    continue;
-                }
-
-                if (rc == NGX_HTTP_PARSE_HEADER_DONE) {
-
-                    /* a whole header has been parsed successfully */
-
-                    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                                   "http proxy trailer done");
-
-                    if (parser->end_stream) {
-                        s->done = 1;
-                        break;
-                    }
-
+            if (rc == NGX_OK) {
+                if (!parser->end_stream) {
                     ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                                   "upstream sent trailer without "
                                   "end stream flag");
                     return NGX_ERROR;
                 }
 
-                /* there was error while a header line parsing */
-
-                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                              "upstream sent invalid trailer");
-
-                return NGX_ERROR;
+                s->done = 1;
+                continue;
             }
 
-            continue;
+            if (rc == NGX_DONE) {
+                continue;
+            }
+
+            return rc;
         }
 
         if (parser->type != NGX_HTTP_V2_DATA_FRAME) {
