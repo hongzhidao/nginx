@@ -88,6 +88,7 @@ typedef struct {
     u_char                         field_state;
 
     unsigned                       literal:1;
+    unsigned                       field_name:1;
     unsigned                       field_huffman:1;
     unsigned                       status:1;
 } ngx_http_proxy_v2_ctx_t;
@@ -3081,22 +3082,18 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
 {
     u_char      ch, *p, *last;
     size_t      len, size;
+    ngx_str_t  *field;
     ngx_uint_t  index, size_update;
     enum {
         sw_start = 0,
         sw_index,
         sw_name_length,
-        sw_name_length_2,
-        sw_name_length_3,
-        sw_name_length_4,
-        sw_name,
-        sw_name_bytes,
         sw_value_length,
-        sw_value_length_2,
-        sw_value_length_3,
-        sw_value_length_4,
-        sw_value,
-        sw_value_bytes
+        sw_length_2,
+        sw_length_3,
+        sw_length_4,
+        sw_field,
+        sw_field_bytes
     } state;
 
     /* header block fragment */
@@ -3232,13 +3229,14 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
 
                 break;
 
-            } else if ((ch & 0xf0) == 0x10) {
+            } else {
                 /*
-                 *  literal header field never indexed:
+                 * literal header field without indexing (N = 0)
+                 * or never indexed (N = 1):
                  *
                  *   0   1   2   3   4   5   6   7
                  * +---+---+---+---+---+---+---+---+
-                 * | 0 | 0 | 0 | 1 |  Index (4+)   |
+                 * | 0 | 0 | 0 | N |  Index (4+)   |
                  * +---+---+-----------------------+
                  * | H |     Value Length (7+)     |
                  * +---+---------------------------+
@@ -3247,7 +3245,7 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
                  *
                  *   0   1   2   3   4   5   6   7
                  * +---+---+---+---+---+---+---+---+
-                 * | 0 | 0 | 0 | 1 |       0       |
+                 * | 0 | 0 | 0 | N |       0       |
                  * +---+---+-----------------------+
                  * | H |     Name Length (7+)      |
                  * +---+---------------------------+
@@ -3273,59 +3271,10 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
                     break;
                 }
 
-                ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                               "http proxy literal header never indexed: %ui",
-                               index);
-
-                ctx->index = index;
-                ctx->literal = 1;
-
-                state = sw_value_length;
-                break;
-
-            } else if ((ch & 0xf0) == 0x00) {
-                /*
-                 * literal header field without indexing:
-                 *
-                 *   0   1   2   3   4   5   6   7
-                 * +---+---+---+---+---+---+---+---+
-                 * | 0 | 0 | 0 | 0 |  Index (4+)   |
-                 * +---+---+-----------------------+
-                 * | H |     Value Length (7+)     |
-                 * +---+---------------------------+
-                 * | Value String (Length octets)  |
-                 * +-------------------------------+
-                 *
-                 *   0   1   2   3   4   5   6   7
-                 * +---+---+---+---+---+---+---+---+
-                 * | 0 | 0 | 0 | 0 |       0       |
-                 * +---+---+-----------------------+
-                 * | H |     Name Length (7+)      |
-                 * +---+---------------------------+
-                 * |  Name String (Length octets)  |
-                 * +---+---------------------------+
-                 * | H |     Value Length (7+)     |
-                 * +---+---------------------------+
-                 * | Value String (Length octets)  |
-                 * +-------------------------------+
-                 */
-
-                index = ch & ~0xf0;
-
-                if (index == 0x0f) {
-                    ctx->index = index;
-                    ctx->literal = 1;
-                    state = sw_index;
-                    break;
-                }
-
-                if (index == 0) {
-                    state = sw_name_length;
-                    break;
-                }
-
-                ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                             "http proxy literal header without indexing: %ui",
+                ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                               "http proxy literal header %s: %ui",
+                               (ch & 0x10) ? "never indexed"
+                                           : "without indexing",
                                index);
 
                 ctx->index = index;
@@ -3334,10 +3283,6 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
                 state = sw_value_length;
                 break;
             }
-
-            /* not reached */
-
-            return NGX_ERROR;
 
         case sw_index:
             ctx->index = ctx->index + (ch & ~0x80);
@@ -3363,88 +3308,97 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
             break;
 
         case sw_name_length:
+        case sw_value_length:
+            ctx->field_name = (state == sw_name_length);
             ctx->field_huffman = ch & 0x80 ? 1 : 0;
             ctx->field_length = ch & ~0x80;
 
             if (ctx->field_length == 0x7f) {
-                state = sw_name_length_2;
+                state = sw_length_2;
                 break;
             }
 
             if (ctx->field_length == 0) {
+                if (!ctx->field_name) {
+                    ngx_str_set(&ctx->value, "");
+                    goto done;
+                }
+
                 ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                               "upstream sent zero http2 "
                               "header name length");
                 return NGX_DECLINED;
             }
 
-            state = sw_name;
+            state = sw_field;
             break;
 
-        case sw_name_length_2:
+        case sw_length_2:
             ctx->field_length += ch & ~0x80;
 
             if (ch & 0x80) {
-                state = sw_name_length_3;
+                state = sw_length_3;
                 break;
             }
 
-            state = sw_name;
+            state = sw_field;
             break;
 
-        case sw_name_length_3:
+        case sw_length_3:
             ctx->field_length += (ch & ~0x80) << 7;
 
             if (ch & 0x80) {
-                state = sw_name_length_4;
+                state = sw_length_4;
                 break;
             }
 
-            state = sw_name;
+            state = sw_field;
             break;
 
-        case sw_name_length_4:
+        case sw_length_4:
             ctx->field_length += (ch & ~0x80) << 14;
 
             if (ch & 0x80) {
                 ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                              "upstream sent too large http2 "
-                              "header name length");
+                              "upstream sent too large http2 header %s length",
+                              ctx->field_name ? "name" : "value");
                 return NGX_DECLINED;
             }
 
-            state = sw_name;
+            state = sw_field;
             break;
 
-        case sw_name:
-            ctx->name.len = ctx->field_huffman ?
-                            ctx->field_length * 8 / 5 : ctx->field_length;
+        case sw_field:
+            field = ctx->field_name ? &ctx->name : &ctx->value;
+            len = ctx->field_huffman ? ctx->field_length * 8 / 5
+                                     : ctx->field_length;
 
-            if (ctx->name.len > ctx->header_limit) {
+            if (len > ctx->header_limit) {
                 ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                               "upstream sent too large http2 "
-                              "header name length: %uz",
-                              ctx->name.len);
+                              "header %s length: %uz",
+                              ctx->field_name ? "name" : "value", len);
                 return NGX_DECLINED;
             }
 
-            ctx->name.data = ngx_pnalloc(r->pool, ctx->name.len + 1);
-            if (ctx->name.data == NULL) {
+            field->data = ngx_pnalloc(r->pool, len + 1);
+            if (field->data == NULL) {
                 return NGX_ERROR;
             }
 
-            ctx->field_end = ctx->name.data;
+            ctx->field_end = field->data;
             ctx->field_rest = ctx->field_length;
             ctx->field_state = 0;
 
-            state = sw_name_bytes;
+            state = sw_field_bytes;
 
             /* fall through */
 
-        case sw_name_bytes:
+        case sw_field_bytes:
 
-            ngx_log_debug4(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                           "http proxy name: len:%uz h:%d last:%uz, rest:%uz",
+            ngx_log_debug5(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                           "http proxy %s: len:%uz h:%d last:%uz, rest:%uz",
+                           ctx->field_name ? "name" : "value",
                            ctx->field_length,
                            ctx->field_huffman,
                            last - p,
@@ -3465,138 +3419,26 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
                     return NGX_DECLINED;
                 }
 
-                ctx->name.len = ctx->field_end - ctx->name.data;
-                ctx->name.data[ctx->name.len] = '\0';
-
             } else {
                 ctx->field_end = ngx_cpymem(ctx->field_end, p, size);
-                ctx->name.data[ctx->name.len] = '\0';
             }
 
             p += size - 1;
 
-            if (ctx->field_rest == 0) {
+            if (ctx->field_rest) {
+                break;
+            }
+
+            field = ctx->field_name ? &ctx->name : &ctx->value;
+            field->len = ctx->field_end - field->data;
+            *ctx->field_end = '\0';
+
+            if (ctx->field_name) {
                 state = sw_value_length;
-            }
-
-            break;
-
-        case sw_value_length:
-            ctx->field_huffman = ch & 0x80 ? 1 : 0;
-            ctx->field_length = ch & ~0x80;
-
-            if (ctx->field_length == 0x7f) {
-                state = sw_value_length_2;
                 break;
             }
 
-            if (ctx->field_length == 0) {
-                ngx_str_set(&ctx->value, "");
-                goto done;
-            }
-
-            state = sw_value;
-            break;
-
-        case sw_value_length_2:
-            ctx->field_length += ch & ~0x80;
-
-            if (ch & 0x80) {
-                state = sw_value_length_3;
-                break;
-            }
-
-            state = sw_value;
-            break;
-
-        case sw_value_length_3:
-            ctx->field_length += (ch & ~0x80) << 7;
-
-            if (ch & 0x80) {
-                state = sw_value_length_4;
-                break;
-            }
-
-            state = sw_value;
-            break;
-
-        case sw_value_length_4:
-            ctx->field_length += (ch & ~0x80) << 14;
-
-            if (ch & 0x80) {
-                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                              "upstream sent too large http2 "
-                              "header value length");
-                return NGX_DECLINED;
-            }
-
-            state = sw_value;
-            break;
-
-        case sw_value:
-            ctx->value.len = ctx->field_huffman ?
-                             ctx->field_length * 8 / 5 : ctx->field_length;
-
-            if (ctx->value.len > ctx->header_limit) {
-                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                              "upstream sent too large http2 "
-                              "header value length: %uz",
-                              ctx->value.len);
-                return NGX_DECLINED;
-            }
-
-            ctx->value.data = ngx_pnalloc(r->pool, ctx->value.len + 1);
-            if (ctx->value.data == NULL) {
-                return NGX_ERROR;
-            }
-
-            ctx->field_end = ctx->value.data;
-            ctx->field_rest = ctx->field_length;
-            ctx->field_state = 0;
-
-            state = sw_value_bytes;
-
-            /* fall through */
-
-        case sw_value_bytes:
-
-            ngx_log_debug4(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                           "http proxy value: len:%uz h:%d last:%uz, rest:%uz",
-                           ctx->field_length,
-                           ctx->field_huffman,
-                           last - p,
-                           parser->rest - (p - b->pos));
-
-            size = ngx_min(last - p, (ssize_t) ctx->field_rest);
-            ctx->field_rest -= size;
-
-            if (ctx->field_huffman) {
-                if (ngx_http_huff_decode(&ctx->field_state, p, size,
-                                         &ctx->field_end,
-                                         ctx->field_rest == 0,
-                                         r->connection->log)
-                    != NGX_OK)
-                {
-                    ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                                  "upstream sent invalid encoded header");
-                    return NGX_DECLINED;
-                }
-
-                ctx->value.len = ctx->field_end - ctx->value.data;
-                ctx->value.data[ctx->value.len] = '\0';
-
-            } else {
-                ctx->field_end = ngx_cpymem(ctx->field_end, p, size);
-                ctx->value.data[ctx->value.len] = '\0';
-            }
-
-            p += size - 1;
-
-            if (ctx->field_rest == 0) {
-                goto done;
-            }
-
-            break;
+            goto done;
         }
 
         continue;
