@@ -83,6 +83,8 @@ static ngx_inline ngx_uint_t ngx_http_upstream_keepalive_valid(
     ngx_http_upstream_keepalive_srv_conf_t *conf, ngx_connection_t *c);
 static ngx_int_t ngx_http_upstream_get_keepalive_peer(ngx_peer_connection_t *pc,
     void *data);
+static ngx_int_t ngx_http_upstream_get_active_peer(ngx_peer_connection_t *pc,
+    ngx_http_upstream_keepalive_peer_data_t *kp);
 static void ngx_http_upstream_free_keepalive_peer(ngx_peer_connection_t *pc,
     void *data, ngx_uint_t state);
 
@@ -254,6 +256,12 @@ ngx_http_upstream_get_keepalive_peer(ngx_peer_connection_t *pc, void *data)
         return rc;
     }
 
+    if (kp->upstream->can_share_connection
+        && ngx_http_upstream_get_active_peer(pc, kp) == NGX_DONE)
+    {
+        return NGX_DONE;
+    }
+
     /* search cache for suitable connection */
 
     cache = &kp->conf->cache;
@@ -304,6 +312,53 @@ found:
     kp->active = item->active;
 
     return NGX_DONE;
+}
+
+
+static ngx_int_t
+ngx_http_upstream_get_active_peer(ngx_peer_connection_t *pc,
+    ngx_http_upstream_keepalive_peer_data_t *kp)
+{
+    ngx_queue_t                           *q, *active;
+    ngx_connection_t                      *c;
+    ngx_http_upstream_t                   *u;
+    ngx_http_upstream_keepalive_active_t  *item;
+
+    u = kp->upstream;
+    active = &kp->conf->active;
+
+    for (q = ngx_queue_head(active); q != ngx_queue_sentinel(active);
+         q = ngx_queue_next(q))
+    {
+        item = ngx_queue_data(q, ngx_http_upstream_keepalive_active_t, queue);
+        c = item->connection;
+
+        if (item->tag != u->conf || item->ssl != u->ssl
+            || item->can_share_connection != u->can_share_connection
+            || c->error || !ngx_http_upstream_keepalive_valid(kp->conf, c))
+        {
+            continue;
+        }
+
+        if (ngx_memn2cmp((u_char *) &item->sockaddr, (u_char *) pc->sockaddr,
+                         item->socklen, pc->socklen) != 0
+            || !u->can_share_connection(c))
+        {
+            continue;
+        }
+
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, pc->log, 0,
+                       "get keepalive peer: sharing connection %p", c);
+
+        item->users++;
+        kp->active = item;
+        pc->connection = c;
+        u->shared = 1;
+
+        return NGX_DONE;
+    }
+
+    return NGX_OK;
 }
 
 
