@@ -58,6 +58,7 @@
 
 
 #define NGX_HTTP_UPSTREAM_NOTIFY_HEADER      0x1
+#define NGX_HTTP_UPSTREAM_NOTIFY_ACTIVE      0x2
 
 
 typedef struct {
@@ -337,6 +338,7 @@ typedef struct {
 
 typedef void (*ngx_http_upstream_handler_pt)(ngx_http_request_t *r,
     ngx_http_upstream_t *u);
+typedef ngx_uint_t (*ngx_http_upstream_can_share_pt)(ngx_connection_t *c);
 
 
 struct ngx_http_upstream_s {
@@ -385,6 +387,7 @@ struct ngx_http_upstream_s {
 #endif
     ngx_int_t                      (*create_request)(ngx_http_request_t *r);
     ngx_int_t                      (*reinit_request)(ngx_http_request_t *r);
+    ngx_http_upstream_can_share_pt   can_share_connection;
     ngx_connection_t              *(*create_stream)(ngx_http_request_t *r);
     void                           (*close_stream)(ngx_connection_t *c);
     ngx_int_t                      (*process_header)(ngx_http_request_t *r);
@@ -420,6 +423,7 @@ struct ngx_http_upstream_s {
 #endif
 
     unsigned                         buffering:1;
+    unsigned                         shared:1;
     unsigned                         keepalive:1;
     unsigned                         upgrade:1;
     unsigned                         error:1;
