@@ -139,6 +139,8 @@ static ngx_http_proxy_v2_conn_t *ngx_http_proxy_v2_init_connection(
     ngx_http_request_t *r);
 static ngx_connection_t *ngx_http_proxy_v2_create_stream(ngx_http_request_t *r);
 static void ngx_http_proxy_v2_close_stream(ngx_connection_t *c);
+static void ngx_http_proxy_v2_release_connection(ngx_http_proxy_v2_stream_t *s);
+static void ngx_http_proxy_v2_detach_writer(ngx_http_proxy_v2_stream_t *s);
 #if (NGX_HTTP_SSL)
 static void ngx_http_proxy_v2_ssl_save_session(ngx_connection_t *c);
 #endif
@@ -1252,45 +1254,78 @@ ngx_http_proxy_v2_create_stream(ngx_http_request_t *r)
 static void
 ngx_http_proxy_v2_close_stream(ngx_connection_t *c)
 {
-    ngx_http_request_t          *r;
     ngx_http_proxy_v2_conn_t    *h2c;
-    ngx_http_proxy_v2_stream_t  *stream;
+    ngx_http_proxy_v2_stream_t  *s;
 
-    stream = (ngx_http_proxy_v2_stream_t *) c;
-    h2c = stream->h2c;
+    s = (ngx_http_proxy_v2_stream_t *) c;
+    h2c = s->h2c;
 
-    ngx_rbtree_delete(&h2c->streams, &stream->node);
+    ngx_rbtree_delete(&h2c->streams, &s->node);
     h2c->processing--;
 
-    if (stream->queue.prev) {
-        ngx_queue_remove(&stream->queue);
-    }
-
-    if (h2c->writing == stream) {
-        h2c->writing = NULL;
-    }
+    ngx_http_proxy_v2_detach_writer(s);
 
     if (h2c->processing == 0) {
-        r = c->data;
+        ngx_http_proxy_v2_release_connection(s);
+    }
+}
+
+
+/* Only the last stream hands the socket back to upstream. */
+
+static void
+ngx_http_proxy_v2_release_connection(ngx_http_proxy_v2_stream_t *s)
+{
+    ngx_connection_t          *pc;
+    ngx_http_request_t        *r;
+    ngx_http_proxy_v2_conn_t  *h2c;
+
+    h2c = s->h2c;
+    pc = h2c->connection;
+    r = s->connection.data;
 
 #if (NGX_HTTP_SSL)
-        if (h2c->connection->ssl) {
-            h2c->connection->ssl->save_session = NULL;
-        }
+    if (pc->ssl) {
+        pc->ssl->save_session = NULL;
+    }
 #endif
 
-        if (stream->read.eof && stream->out_closed
-            && !c->error && !h2c->goaway && !h2c->failed
-            && h2c->parser.state == ngx_http_proxy_v2_st_start
-            && !h2c->parser.continuation && h2c->buffer.pos == h2c->buffer.last
-            && !h2c->out && !ngx_http_proxy_v2_write_pending(h2c))
-        {
-            if (ngx_pfree(h2c->connection->pool, h2c->buffer.start) == NGX_OK) {
-                ngx_memzero(&h2c->buffer, sizeof(ngx_buf_t));
-            }
+    if (!s->read.eof || !s->out_closed || s->connection.error
+        || h2c->goaway || h2c->failed)
+    {
+        return;
+    }
 
-            r->upstream->keepalive = 1;
-        }
+    /* Cache only at a frame boundary with both directions idle. */
+
+    if (h2c->parser.state != ngx_http_proxy_v2_st_start
+        || h2c->parser.continuation || h2c->buffer.pos != h2c->buffer.last
+        || h2c->out || ngx_http_proxy_v2_write_pending(h2c))
+    {
+        return;
+    }
+
+    if (ngx_pfree(pc->pool, h2c->buffer.start) == NGX_OK) {
+        ngx_memzero(&h2c->buffer, sizeof(ngx_buf_t));
+    }
+
+    r->upstream->keepalive = 1;
+}
+
+
+static void
+ngx_http_proxy_v2_detach_writer(ngx_http_proxy_v2_stream_t *s)
+{
+    ngx_http_proxy_v2_conn_t  *h2c;
+
+    h2c = s->h2c;
+
+    if (s->queue.prev) {
+        ngx_queue_remove(&s->queue);
+    }
+
+    if (h2c->writing == s) {
+        h2c->writing = NULL;
     }
 }
 
