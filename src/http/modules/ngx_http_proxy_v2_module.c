@@ -180,6 +180,7 @@ static ngx_int_t ngx_http_proxy_v2_process_stream_frame(
 static ngx_int_t ngx_http_proxy_v2_read_headers(ngx_http_proxy_v2_stream_t *s);
 static ngx_int_t ngx_http_proxy_v2_recv_headers(ngx_http_proxy_v2_conn_t *h2c,
     ngx_http_upstream_t *u);
+static ngx_int_t ngx_http_proxy_v2_read_trailers(ngx_http_proxy_v2_stream_t *s);
 static ngx_int_t ngx_http_proxy_v2_process_data(ngx_http_proxy_v2_stream_t *s);
 static ngx_int_t ngx_http_proxy_v2_process_header(ngx_http_request_t *r);
 static ngx_int_t ngx_http_proxy_v2_process_header_block(ngx_http_request_t *r,
@@ -2215,14 +2216,11 @@ ngx_http_proxy_v2_charge_connection(ngx_http_proxy_v2_conn_t *h2c, size_t size)
 static ngx_int_t
 ngx_http_proxy_v2_process_stream_frame(ngx_http_proxy_v2_stream_t *s)
 {
-    u_char                      *pos;
     ngx_int_t                    rc;
-    ngx_buf_t                   *b;
     ngx_http_request_t          *r;
     ngx_http_proxy_v2_parser_t  *parser;
 
     parser = &s->h2c->parser;
-    b = &s->h2c->buffer;
 
     if (s->done) {
         ngx_log_error(NGX_LOG_ERR, s->connection.log, 0,
@@ -2260,23 +2258,7 @@ ngx_http_proxy_v2_process_stream_frame(ngx_http_proxy_v2_stream_t *s)
         rc = ngx_http_proxy_v2_process_data(s);
 
     } else {
-        if (parser->state == ngx_http_proxy_v2_st_header) {
-            r->upstream->pipe->read_length += NGX_HTTP_V2_FRAME_HEADER_SIZE;
-        }
-
-        pos = b->pos;
-        rc = ngx_http_proxy_v2_process_trailers(r, parser, b);
-        r->upstream->pipe->read_length += b->pos - pos;
-
-        if (rc == NGX_AGAIN && parser->state == ngx_http_proxy_v2_st_start) {
-            return NGX_OK;
-        }
-
-        if (rc == NGX_OK && !parser->end_stream) {
-            ngx_log_error(NGX_LOG_ERR, s->connection.log, 0,
-                          "upstream sent trailer without end stream flag");
-            return NGX_DECLINED;
-        }
+        rc = ngx_http_proxy_v2_read_trailers(s);
     }
 
     if (rc == NGX_OK && parser->end_stream && !parser->continuation) {
@@ -2437,6 +2419,49 @@ ngx_http_proxy_v2_recv_headers(ngx_http_proxy_v2_conn_t *h2c,
     }
 
     parser->state = ngx_http_proxy_v2_st_start;
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_proxy_v2_read_trailers(ngx_http_proxy_v2_stream_t *s)
+{
+    u_char                      *pos;
+    ngx_int_t                    rc;
+    ngx_buf_t                   *b;
+    ngx_event_pipe_t            *p;
+    ngx_http_request_t          *r;
+    ngx_http_proxy_v2_parser_t  *parser;
+
+    r = s->connection.data;
+    p = r->upstream->pipe;
+    b = &s->h2c->buffer;
+    parser = &s->h2c->parser;
+
+    if (parser->state == ngx_http_proxy_v2_st_header) {
+        p->read_length += NGX_HTTP_V2_FRAME_HEADER_SIZE;
+    }
+
+    pos = b->pos;
+    rc = ngx_http_proxy_v2_process_trailers(r, parser, b);
+    p->read_length += b->pos - pos;
+
+    if (rc == NGX_AGAIN) {
+        /* Dispatch the next CONTINUATION if this frame is complete. */
+        return (parser->state == ngx_http_proxy_v2_st_start)
+               ? NGX_OK : NGX_AGAIN;
+    }
+
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    if (!parser->end_stream) {
+        ngx_log_error(NGX_LOG_ERR, s->connection.log, 0,
+                      "upstream sent trailer without end stream flag");
+        return NGX_DECLINED;
+    }
 
     return NGX_OK;
 }
