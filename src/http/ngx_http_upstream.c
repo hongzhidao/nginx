@@ -2231,9 +2231,7 @@ ngx_http_upstream_send_request(ngx_http_request_t *r, ngx_http_upstream_t *u,
     ngx_uint_t do_write)
 {
     ngx_int_t          rc;
-    ngx_connection_t  *c, *pc;
-
-    pc = u->peer.connection;
+    ngx_connection_t  *c;
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "http upstream send request");
@@ -2242,7 +2240,9 @@ ngx_http_upstream_send_request(ngx_http_request_t *r, ngx_http_upstream_t *u,
         u->state->connect_time = ngx_current_msec - u->start_time;
     }
 
-    if (!u->request_sent && ngx_http_upstream_test_connect(pc) != NGX_OK) {
+    if (!u->request_sent
+        && ngx_http_upstream_test_connect(u->peer.connection) != NGX_OK)
+    {
         ngx_http_upstream_next(r, u, NGX_HTTP_UPSTREAM_FT_ERROR);
         return;
     }
@@ -2285,8 +2285,8 @@ ngx_http_upstream_send_request(ngx_http_request_t *r, ngx_http_upstream_t *u,
             return;
         }
 
-        if (pc->write->ready && pc->tcp_nopush == NGX_TCP_NOPUSH_SET) {
-            if (ngx_tcp_push(pc->fd) == -1) {
+        if (c->write->ready && c->tcp_nopush == NGX_TCP_NOPUSH_SET) {
+            if (ngx_tcp_push(c->fd) == -1) {
                 ngx_log_error(NGX_LOG_CRIT, c->log, ngx_socket_errno,
                               ngx_tcp_push_n " failed");
                 ngx_http_upstream_finalize_request(r, u,
@@ -2294,7 +2294,7 @@ ngx_http_upstream_send_request(ngx_http_request_t *r, ngx_http_upstream_t *u,
                 return;
             }
 
-            pc->tcp_nopush = NGX_TCP_NOPUSH_UNSET;
+            c->tcp_nopush = NGX_TCP_NOPUSH_UNSET;
         }
 
         if (c->read->ready) {
@@ -2310,8 +2310,8 @@ ngx_http_upstream_send_request(ngx_http_request_t *r, ngx_http_upstream_t *u,
         ngx_del_timer(c->write);
     }
 
-    if (pc->tcp_nopush == NGX_TCP_NOPUSH_SET) {
-        if (ngx_tcp_push(pc->fd) == -1) {
+    if (c->tcp_nopush == NGX_TCP_NOPUSH_SET) {
+        if (ngx_tcp_push(c->fd) == -1) {
             ngx_log_error(NGX_LOG_CRIT, c->log, ngx_socket_errno,
                           ngx_tcp_push_n " failed");
             ngx_http_upstream_finalize_request(r, u,
@@ -2319,7 +2319,7 @@ ngx_http_upstream_send_request(ngx_http_request_t *r, ngx_http_upstream_t *u,
             return;
         }
 
-        pc->tcp_nopush = NGX_TCP_NOPUSH_UNSET;
+        c->tcp_nopush = NGX_TCP_NOPUSH_UNSET;
     }
 
     if (!u->conf->preserve_output) {
