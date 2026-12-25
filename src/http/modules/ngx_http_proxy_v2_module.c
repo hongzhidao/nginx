@@ -55,6 +55,7 @@ typedef struct {
     ngx_chain_t                   *busy;        /* unsent part of the batch */
     ngx_http_proxy_v2_stream_t    *writing;     /* current request batch */
     ngx_queue_t                    waiting;
+    ngx_buf_t                     *pending;     /* detached writer output */
 
     size_t                         init_send_window;
     size_t                         init_recv_window;
@@ -146,6 +147,7 @@ static ngx_connection_t *ngx_http_proxy_v2_create_stream(ngx_http_request_t *r);
 static void ngx_http_proxy_v2_close_stream(ngx_connection_t *c);
 static void ngx_http_proxy_v2_release_connection(ngx_http_proxy_v2_stream_t *s);
 static void ngx_http_proxy_v2_detach_writer(ngx_http_proxy_v2_stream_t *s);
+static ngx_int_t ngx_http_proxy_v2_save_output(ngx_http_proxy_v2_conn_t *h2c);
 #if (NGX_HTTP_SSL)
 static void ngx_http_proxy_v2_ssl_save_session(ngx_connection_t *c);
 #endif
@@ -1352,6 +1354,7 @@ ngx_http_proxy_v2_release_connection(ngx_http_proxy_v2_stream_t *s)
 static void
 ngx_http_proxy_v2_detach_writer(ngx_http_proxy_v2_stream_t *s)
 {
+    ngx_chain_t               *cl;
     ngx_http_proxy_v2_conn_t  *h2c;
 
     h2c = s->h2c;
@@ -1360,9 +1363,111 @@ ngx_http_proxy_v2_detach_writer(ngx_http_proxy_v2_stream_t *s)
         ngx_queue_remove(&s->queue);
     }
 
-    if (h2c->writing == s) {
-        h2c->writing = NULL;
+    while (s->in) {
+        cl = s->in;
+        s->in = cl->next;
+        ngx_free_chain(h2c->connection->pool, cl);
     }
+
+    if (h2c->writing != s) {
+        return;
+    }
+
+    h2c->writing = NULL;
+
+    if (h2c->processing == 0 || h2c->failed) {
+        return;
+    }
+
+    if (ngx_http_proxy_v2_save_output(h2c) != NGX_OK) {
+        ngx_http_proxy_v2_fail_connection(h2c, NGX_ERROR);
+        return;
+    }
+
+    ngx_post_event(h2c->connection->write, &ngx_posted_events);
+}
+
+
+static ngx_int_t
+ngx_http_proxy_v2_save_output(ngx_http_proxy_v2_conn_t *h2c)
+{
+    size_t        size, n;
+    ngx_buf_t    *b, *buf;
+    ngx_pool_t   *pool;
+    ngx_chain_t  *cl;
+
+    /*
+     * Finish the current batch before sending any other frames.  Its
+     * buffers may refer to the closing request's pool or body file.
+     */
+
+    if (h2c->busy == NULL) {
+        /* Only the SSL buffer remains. */
+        return NGX_OK;
+    }
+
+    pool = h2c->connection->pool;
+    size = 0;
+
+    for (cl = h2c->busy; cl; cl = cl->next) {
+        size += ngx_buf_size(cl->buf);
+    }
+
+    buf = h2c->pending;
+
+    if (buf == NULL) {
+        buf = ngx_create_temp_buf(pool, size);
+        if (buf == NULL) {
+            return NGX_ERROR;
+        }
+
+        h2c->pending = buf;
+
+    } else if (size > (size_t) (buf->end - buf->start)) {
+        ngx_pfree(pool, buf->start);
+
+        buf->start = ngx_palloc(pool, size);
+        if (buf->start == NULL) {
+            return NGX_ERROR;
+        }
+
+        buf->end = buf->start + size;
+    }
+
+    buf->pos = buf->start;
+    buf->last = buf->start;
+    buf->flush = 1;
+
+    for (cl = h2c->busy; cl; cl = cl->next) {
+        b = cl->buf;
+        n = ngx_buf_size(b);
+
+        if (ngx_buf_in_memory(b)) {
+            buf->last = ngx_cpymem(buf->last, b->pos, n);
+
+        } else {
+            if (ngx_read_file(b->file, buf->last, n, b->file_pos)
+                != (ssize_t) n)
+            {
+                return NGX_ERROR;
+            }
+
+            buf->last += n;
+        }
+    }
+
+    ngx_http_proxy_v2_recycle_output(h2c, NULL);
+
+    cl = ngx_alloc_chain_link(pool);
+    if (cl == NULL) {
+        return NGX_ERROR;
+    }
+
+    cl->buf = buf;
+    cl->next = NULL;
+    h2c->busy = cl;
+
+    return NGX_OK;
 }
 
 
@@ -1872,7 +1977,7 @@ ngx_http_proxy_v2_body_output_filter(void *data, ngx_chain_t *in)
     s = (ngx_http_proxy_v2_stream_t *) r->upstream->connection;
     h2c = s->h2c;
 
-    if (s->connection.error) {
+    if (h2c->failed || s->connection.error) {
         /* Leave the stream result to the posted read event. */
         return NGX_AGAIN;
     }
