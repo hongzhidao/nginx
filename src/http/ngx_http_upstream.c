@@ -101,6 +101,7 @@ static void ngx_http_upstream_dummy_handler(ngx_http_request_t *r,
     ngx_http_upstream_t *u);
 static void ngx_http_upstream_next(ngx_http_request_t *r,
     ngx_http_upstream_t *u, ngx_uint_t ft_type);
+static void ngx_http_upstream_finalize_state(ngx_http_upstream_t *u);
 static void ngx_http_upstream_cleanup(void *data);
 static void ngx_http_upstream_finalize_request(ngx_http_request_t *r,
     ngx_http_upstream_t *u, ngx_int_t rc);
@@ -3672,17 +3673,21 @@ ngx_http_upstream_send_response(ngx_http_request_t *r, ngx_http_upstream_t *u)
     }
 #endif
 
-    p->preread_bufs = ngx_alloc_chain_link(r->pool);
-    if (p->preread_bufs == NULL) {
-        ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
-        return;
+    if (p->read_input == NULL) {
+        p->preread_bufs = ngx_alloc_chain_link(r->pool);
+        if (p->preread_bufs == NULL) {
+            ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
+            return;
+        }
+
+        p->preread_bufs->buf = &u->buffer;
+        p->preread_bufs->next = NULL;
+        u->buffer.recycled = 1;
+
+        /* The pipe advances last as if it had read these bytes itself. */
+        p->preread_size = u->buffer.last - u->buffer.pos;
+        u->buffer.last = u->buffer.pos;
     }
-
-    p->preread_bufs->buf = &u->buffer;
-    p->preread_bufs->next = NULL;
-    u->buffer.recycled = 1;
-
-    p->preread_size = u->buffer.last - u->buffer.pos;
 
     if (u->cacheable) {
 
@@ -3700,12 +3705,6 @@ ngx_http_upstream_send_response(ngx_http_request_t *r, ngx_http_upstream_t *u)
 
     /* TODO: p->free_bufs = 0 if use ngx_create_chain_of_bufs() */
     p->free_bufs = 1;
-
-    /*
-     * event_pipe would do u->buffer.last += p->preread_size
-     * as though these bytes were read
-     */
-    u->buffer.last = u->buffer.pos;
 
     if (u->conf->cyclic_temp_file) {
 
@@ -4743,12 +4742,7 @@ ngx_http_upstream_next(ngx_http_request_t *r, ngx_http_upstream_t *u,
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "http next upstream, %xi", ft_type);
 
-    u->state->response_time = ngx_current_msec - u->start_time;
-
-    if (u->connection) {
-        u->state->bytes_sent = u->connection->sent;
-    }
-
+    ngx_http_upstream_finalize_state(u);
     ngx_http_upstream_close_stream(u);
 
     if (u->peer.sockaddr) {
@@ -4893,7 +4887,33 @@ ngx_http_upstream_next(ngx_http_request_t *r, ngx_http_upstream_t *u,
         u->peer.connection = NULL;
     }
 
+    /* A connection reader may have queued body data before the retry. */
+    if (u->pipe) {
+        u->pipe->read_length = 0;
+    }
+
     ngx_http_upstream_connect(r, u);
+}
+
+
+static void
+ngx_http_upstream_finalize_state(ngx_http_upstream_t *u)
+{
+    if (u->state == NULL || u->state->response_time != (ngx_msec_t) -1) {
+        return;
+    }
+
+    u->state->response_time = ngx_current_msec - u->start_time;
+
+    if (u->pipe && u->pipe->read_length) {
+        u->state->bytes_received += u->pipe->read_length
+                                    - u->pipe->preread_size;
+        u->state->response_length = u->pipe->read_length;
+    }
+
+    if (u->connection) {
+        u->state->bytes_sent = u->connection->sent;
+    }
 }
 
 
@@ -4932,19 +4952,7 @@ ngx_http_upstream_finalize_request(ngx_http_request_t *r,
         u->resolved->ctx = NULL;
     }
 
-    if (u->state && u->state->response_time == (ngx_msec_t) -1) {
-        u->state->response_time = ngx_current_msec - u->start_time;
-
-        if (u->pipe && u->pipe->read_length) {
-            u->state->bytes_received += u->pipe->read_length
-                                        - u->pipe->preread_size;
-            u->state->response_length = u->pipe->read_length;
-        }
-
-        if (u->connection) {
-            u->state->bytes_sent = u->connection->sent;
-        }
-    }
+    ngx_http_upstream_finalize_state(u);
 
     u->finalize_request(r, rc);
 
