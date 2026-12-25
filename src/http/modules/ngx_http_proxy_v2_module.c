@@ -42,6 +42,7 @@ typedef struct ngx_http_proxy_v2_stream_s  ngx_http_proxy_v2_stream_t;
 
 typedef struct {
     ngx_connection_t              *connection;
+    ngx_log_t                      log;
 
     ngx_rbtree_t                   streams;
     ngx_rbtree_node_t              sentinel;
@@ -137,6 +138,10 @@ static ngx_int_t ngx_http_proxy_v2_create_request(ngx_http_request_t *r);
 static ngx_int_t ngx_http_proxy_v2_reinit_request(ngx_http_request_t *r);
 static ngx_http_proxy_v2_conn_t *ngx_http_proxy_v2_init_connection(
     ngx_http_request_t *r);
+static void ngx_http_proxy_v2_set_connection_log(ngx_connection_t *c,
+    ngx_log_t *log);
+static u_char *ngx_http_proxy_v2_log_error(ngx_log_t *log, u_char *buf,
+    size_t len);
 static ngx_connection_t *ngx_http_proxy_v2_create_stream(ngx_http_request_t *r);
 static void ngx_http_proxy_v2_close_stream(ngx_connection_t *c);
 static void ngx_http_proxy_v2_release_connection(ngx_http_proxy_v2_stream_t *s);
@@ -1179,6 +1184,16 @@ ngx_http_proxy_v2_init_connection(ngx_http_request_t *r)
         b->temporary = 1;
     }
 
+    /* The socket may outlive the request that opened it. */
+
+    h2c->log = *pc->log;
+    h2c->log.connection = pc->number;
+    h2c->log.handler = ngx_http_proxy_v2_log_error;
+    h2c->log.data = &pc->addr_text;
+    h2c->log.action = NULL;
+
+    ngx_http_proxy_v2_set_connection_log(pc, &h2c->log);
+
     pc->data = h2c;
     pc->read->handler = ngx_http_proxy_v2_read_handler;
     pc->write->handler = ngx_http_proxy_v2_write_handler;
@@ -1194,6 +1209,23 @@ ngx_http_proxy_v2_init_connection(ngx_http_request_t *r)
     }
 
     return h2c;
+}
+
+
+static void
+ngx_http_proxy_v2_set_connection_log(ngx_connection_t *c, ngx_log_t *log)
+{
+    c->log = log;
+    c->pool->log = log;
+    c->read->log = log;
+    c->write->log = log;
+}
+
+
+static u_char *
+ngx_http_proxy_v2_log_error(ngx_log_t *log, u_char *buf, size_t len)
+{
+    return ngx_snprintf(buf, len, ", upstream: \"%V\"", log->data);
 }
 
 
@@ -1283,6 +1315,10 @@ ngx_http_proxy_v2_release_connection(ngx_http_proxy_v2_stream_t *s)
     h2c = s->h2c;
     pc = h2c->connection;
     r = s->connection.data;
+
+    /* Upstream destroys the connection pool before closing the socket. */
+
+    ngx_http_proxy_v2_set_connection_log(pc, s->connection.log);
 
 #if (NGX_HTTP_SSL)
     if (pc->ssl) {
@@ -4223,6 +4259,14 @@ ngx_http_proxy_v2_get_connection(ngx_peer_connection_t *pc)
         ngx_log_error(NGX_LOG_ERR, c->log, 0,
                       "no connection data found for "
                       "keepalive http2 connection");
+        return NULL;
+    }
+
+    /* The peer name may be allocated from the request pool. */
+
+    c->addr_text.len = pc->name->len;
+    c->addr_text.data = ngx_pstrdup(c->pool, pc->name);
+    if (c->addr_text.data == NULL) {
         return NULL;
     }
 
