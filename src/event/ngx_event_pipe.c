@@ -12,6 +12,8 @@
 
 
 static ngx_int_t ngx_event_pipe_read_upstream(ngx_event_pipe_t *p);
+static ngx_inline ngx_uint_t ngx_event_pipe_downstream_ready(
+    ngx_event_pipe_t *p);
 static ngx_int_t ngx_event_pipe_write_to_downstream(ngx_event_pipe_t *p);
 
 static ngx_int_t ngx_event_pipe_write_chain_to_temp_file(ngx_event_pipe_t *p);
@@ -247,12 +249,7 @@ ngx_event_pipe_read_upstream(ngx_event_pipe_t *p)
                 chain->buf = b;
                 chain->next = NULL;
 
-            } else if (!p->cacheable
-                       && !p->downstream_error
-                       && p->downstream->data == p->output_ctx
-                       && p->downstream->write->ready
-                       && !p->downstream->write->delayed)
-            {
+            } else if (!p->cacheable && ngx_event_pipe_downstream_ready(p)) {
                 /*
                  * if the bufs are not needed to be saved in a cache and
                  * a downstream is ready then write the bufs to a downstream
@@ -489,6 +486,14 @@ ngx_event_pipe_read_upstream(ngx_event_pipe_t *p)
 }
 
 
+static ngx_inline ngx_uint_t
+ngx_event_pipe_downstream_ready(ngx_event_pipe_t *p)
+{
+    return !p->downstream_error && p->downstream->data == p->output_ctx
+           && p->downstream->write->ready && !p->downstream->write->delayed;
+}
+
+
 static ngx_int_t
 ngx_event_pipe_write_to_downstream(ngx_event_pipe_t *p)
 {
@@ -580,10 +585,7 @@ ngx_event_pipe_write_to_downstream(ngx_event_pipe_t *p)
             break;
         }
 
-        if (downstream->data != p->output_ctx
-            || !downstream->write->ready
-            || downstream->write->delayed)
-        {
+        if (!ngx_event_pipe_downstream_ready(p)) {
             break;
         }
 
