@@ -18,6 +18,7 @@ typedef struct {
 
     ngx_queue_t                        cache;
     ngx_queue_t                        free;
+    ngx_queue_t                        active;
 
     ngx_http_upstream_init_peer_pt     original_init_peer;
 
@@ -27,7 +28,22 @@ typedef struct {
 
 
 typedef struct {
+    ngx_queue_t                        queue;
+    ngx_connection_t                  *connection;
+    ngx_uint_t                         users;
+
+    socklen_t                          socklen;
+    ngx_sockaddr_t                     sockaddr;
+
+    ngx_http_upstream_conf_t          *tag;
+    ngx_http_upstream_can_share_pt     can_share_connection;
+    ngx_uint_t                         ssl; /* unsigned  ssl:1; */
+} ngx_http_upstream_keepalive_active_t;
+
+
+typedef struct {
     ngx_http_upstream_keepalive_srv_conf_t  *conf;
+    ngx_http_upstream_keepalive_active_t    *active;
 
     ngx_queue_t                        queue;
     ngx_connection_t                  *connection;
@@ -42,6 +58,7 @@ typedef struct {
 
 typedef struct {
     ngx_http_upstream_keepalive_srv_conf_t  *conf;
+    ngx_http_upstream_keepalive_active_t    *active;
 
     ngx_http_upstream_t               *upstream;
 
@@ -176,6 +193,7 @@ ngx_http_upstream_init_keepalive_peer(ngx_http_request_t *r,
     }
 
     kp->conf = kcf;
+    kp->active = NULL;
     kp->upstream = r->upstream;
     kp->data = r->upstream->peer.data;
     kp->original_get_peer = r->upstream->peer.get;
@@ -192,7 +210,7 @@ ngx_http_upstream_init_keepalive_peer(ngx_http_request_t *r,
     r->upstream->peer.save_session = ngx_http_upstream_keepalive_save_session;
 #endif
 
-    if (r->upstream->peer.notify) {
+    if (r->upstream->peer.notify || r->upstream->can_share_connection) {
         kp->original_notify = r->upstream->peer.notify;
         r->upstream->peer.notify = ngx_http_upstream_notify_keepalive_peer;
     }
@@ -269,6 +287,7 @@ found:
 
     pc->connection = c;
     pc->cached = 1;
+    kp->active = item->active;
 
     return NGX_DONE;
 }
@@ -279,6 +298,7 @@ ngx_http_upstream_free_keepalive_peer(ngx_peer_connection_t *pc, void *data,
     ngx_uint_t state)
 {
     ngx_http_upstream_keepalive_peer_data_t  *kp = data;
+    ngx_http_upstream_keepalive_active_t     *active;
     ngx_http_upstream_keepalive_cache_t      *item;
 
     ngx_queue_t          *q;
@@ -287,6 +307,20 @@ ngx_http_upstream_free_keepalive_peer(ngx_peer_connection_t *pc, void *data,
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, pc->log, 0,
                    "free keepalive peer");
+
+    active = kp->active;
+    kp->active = NULL;
+
+    /* A connection taken from the idle cache may not yet be active. */
+
+    if (active && active->users) {
+        if (--active->users != 0) {
+            pc->connection = NULL;
+            goto invalid;
+        }
+
+        ngx_queue_remove(&active->queue);
+    }
 
     /* cache valid connections */
 
@@ -351,6 +385,7 @@ ngx_http_upstream_free_keepalive_peer(ngx_peer_connection_t *pc, void *data,
 
     item->connection = c;
     item->tag = u->conf;
+    item->active = active;
 
     pc->connection = NULL;
 
@@ -486,8 +521,39 @@ ngx_http_upstream_notify_keepalive_peer(ngx_peer_connection_t *pc, void *data,
     ngx_uint_t type)
 {
     ngx_http_upstream_keepalive_peer_data_t  *kp = data;
+    ngx_http_upstream_keepalive_active_t     *active;
 
-    kp->original_notify(pc, kp->data, type);
+    if (kp->original_notify) {
+        kp->original_notify(pc, kp->data, type);
+    }
+
+    if (type != NGX_HTTP_UPSTREAM_NOTIFY_ACTIVE) {
+        return;
+    }
+
+    /* Reuse the connection's entry across trips to the idle cache. */
+
+    active = kp->active;
+
+    if (active == NULL) {
+        active = ngx_palloc(pc->connection->pool,
+                            sizeof(ngx_http_upstream_keepalive_active_t));
+        if (active == NULL) {
+            return;
+        }
+
+        kp->active = active;
+        active->connection = pc->connection;
+        active->socklen = pc->socklen;
+        ngx_memcpy(&active->sockaddr, pc->sockaddr, pc->socklen);
+    }
+
+    active->users = 1;
+    active->tag = kp->upstream->conf;
+    active->ssl = kp->upstream->ssl;
+    active->can_share_connection = kp->upstream->can_share_connection;
+
+    ngx_queue_insert_head(&kp->conf->active, &active->queue);
 }
 
 
@@ -568,6 +634,7 @@ ngx_http_upstream_keepalive_init_main_conf(ngx_conf_t *cf, void *conf)
 
         ngx_queue_init(&kcf->cache);
         ngx_queue_init(&kcf->free);
+        ngx_queue_init(&kcf->active);
 
         for (j = 0; j < kcf->max_cached; j++) {
             ngx_queue_insert_head(&kcf->free, &cached[j].queue);
