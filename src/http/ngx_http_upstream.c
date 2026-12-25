@@ -1603,6 +1603,7 @@ ngx_http_upstream_connect(ngx_http_request_t *r, ngx_http_upstream_t *u)
     u->state->connect_time = (ngx_msec_t) -1;
     u->state->header_time = (ngx_msec_t) -1;
 
+    u->shared = 0;
     rc = ngx_event_connect_peer(&u->peer);
 
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
@@ -1653,6 +1654,16 @@ ngx_http_upstream_connect(ngx_http_request_t *r, ngx_http_upstream_t *u)
 
     c->requests++;
 
+    u->write_event_handler = ngx_http_upstream_send_request_handler;
+    u->read_event_handler = ngx_http_upstream_process_header;
+
+    u->output.sendfile = c->sendfile && r->connection->sendfile;
+
+    if (u->shared) {
+        /* The connection already has its own handlers and log. */
+        goto output;
+    }
+
     u->connection = c;
 
     c->data = r;
@@ -1660,11 +1671,7 @@ ngx_http_upstream_connect(ngx_http_request_t *r, ngx_http_upstream_t *u)
     c->write->handler = ngx_http_upstream_handler;
     c->read->handler = ngx_http_upstream_handler;
 
-    u->write_event_handler = ngx_http_upstream_send_request_handler;
-    u->read_event_handler = ngx_http_upstream_process_header;
-
-    c->sendfile &= r->connection->sendfile;
-    u->output.sendfile = c->sendfile;
+    c->sendfile = u->output.sendfile;
 
     if (r->connection->tcp_nopush == NGX_TCP_NOPUSH_DISABLED) {
         c->tcp_nopush = NGX_TCP_NOPUSH_DISABLED;
@@ -1686,6 +1693,8 @@ ngx_http_upstream_connect(ngx_http_request_t *r, ngx_http_upstream_t *u)
     c->pool->log = c->log;
     c->read->log = c->log;
     c->write->log = c->log;
+
+output:
 
     /* init or reinit the ngx_output_chain() and ngx_chain_writer() contexts */
 
@@ -1771,8 +1780,17 @@ ngx_http_upstream_create_stream(ngx_http_request_t *r, ngx_http_upstream_t *u)
     u->connection = c;
     u->writer.connection = c;
 
+    if (u->shared) {
+        return NGX_OK;
+    }
+
     if (u->peer.connection->write->timer_set) {
         ngx_del_timer(u->peer.connection->write);
+    }
+
+    if (u->can_share_connection && u->peer.notify) {
+        u->peer.notify(&u->peer, u->peer.data,
+                       NGX_HTTP_UPSTREAM_NOTIFY_ACTIVE);
     }
 
     return NGX_OK;
@@ -2240,7 +2258,7 @@ ngx_http_upstream_send_request(ngx_http_request_t *r, ngx_http_upstream_t *u,
         u->state->connect_time = ngx_current_msec - u->start_time;
     }
 
-    if (!u->request_sent
+    if (!u->request_sent && !u->shared
         && ngx_http_upstream_test_connect(u->peer.connection) != NGX_OK)
     {
         ngx_http_upstream_next(r, u, NGX_HTTP_UPSTREAM_FT_ERROR);
