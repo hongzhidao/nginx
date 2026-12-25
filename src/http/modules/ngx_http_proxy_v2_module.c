@@ -2779,26 +2779,12 @@ ngx_http_proxy_v2_process_trailers(ngx_http_request_t *r,
         }
 
         if (rc == NGX_HTTP_PARSE_HEADER_DONE) {
-            ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                           "http proxy trailer done");
-
             return NGX_OK;
         }
 
-        if (rc != NGX_OK) {
+        if (rc != NGX_OK || (ctx->name.len && ctx->name.data[0] == ':')) {
             ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                           "upstream sent invalid trailer");
-            return NGX_DECLINED;
-        }
-
-        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                       "http proxy trailer: \"%V: %V\"",
-                       &ctx->name, &ctx->value);
-
-        if (ctx->name.len && ctx->name.data[0] == ':') {
-            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                          "upstream sent invalid trailer \"%V: %V\"",
-                          &ctx->name, &ctx->value);
             return NGX_DECLINED;
         }
 
