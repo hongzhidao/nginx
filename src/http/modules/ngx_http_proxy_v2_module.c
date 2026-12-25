@@ -137,6 +137,8 @@ typedef struct {
 
 static ngx_int_t ngx_http_proxy_v2_create_request(ngx_http_request_t *r);
 static ngx_int_t ngx_http_proxy_v2_reinit_request(ngx_http_request_t *r);
+static ngx_inline ngx_uint_t ngx_http_proxy_v2_can_open_stream(
+    ngx_http_proxy_v2_conn_t *h2c);
 static ngx_http_proxy_v2_conn_t *ngx_http_proxy_v2_init_connection(
     ngx_http_request_t *r);
 static void ngx_http_proxy_v2_set_connection_log(ngx_connection_t *c,
@@ -1128,6 +1130,15 @@ ngx_http_proxy_v2_reinit_request(ngx_http_request_t *r)
 }
 
 
+static ngx_inline ngx_uint_t
+ngx_http_proxy_v2_can_open_stream(ngx_http_proxy_v2_conn_t *h2c)
+{
+    return !h2c->failed && !h2c->goaway
+           && h2c->processing < h2c->max_streams
+           && h2c->next_stream_id <= h2c->last_stream_id;
+}
+
+
 static ngx_http_proxy_v2_conn_t *
 ngx_http_proxy_v2_init_connection(ngx_http_request_t *r)
 {
@@ -1343,7 +1354,7 @@ ngx_http_proxy_v2_release_connection(ngx_http_proxy_v2_stream_t *s)
 #endif
 
     if (!s->read.eof || !s->out_closed || s->connection.error
-        || h2c->goaway || h2c->failed)
+        || !ngx_http_proxy_v2_can_open_stream(h2c))
     {
         return;
     }
