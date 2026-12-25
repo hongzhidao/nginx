@@ -106,6 +106,7 @@ struct ngx_http_proxy_v2_stream_s {
 
     ssize_t                        send_window;
     size_t                         recv_window;
+    size_t                         recv_threshold;
 
     ngx_chain_t                   *in;
     ngx_chain_t                   *body;
@@ -1181,6 +1182,7 @@ ngx_http_proxy_v2_create_stream(ngx_http_request_t *r)
     stream->h2c = h2c;
     stream->send_window = h2c->init_send_window;
     stream->recv_window = h2c->init_recv_window;
+    stream->recv_threshold = h2c->init_recv_window / 2;
     stream->last_body = &stream->body;
     r->upstream->pipe->input_ctx = stream;
 
@@ -3996,13 +3998,21 @@ ngx_http_proxy_v2_update_window(ngx_event_pipe_t *p)
         return NGX_OK;
     }
 
+    /* Consider extending the window only after half of it is spent. */
+
+    if (s->recv_window > s->recv_threshold) {
+        return NGX_OK;
+    }
+
     window = ngx_http_proxy_v2_capacity(p, s->h2c->init_recv_window);
 
     /* Time out reads into a partial buffer even if no whole buffers remain. */
 
     s->read.active = (window || s->recv_window);
 
-    if (window <= s->recv_window) {
+    /* Avoid small increments when most buffers are still busy. */
+
+    if (window == 0 || s->recv_window > window / 2) {
         return NGX_OK;
     }
 
@@ -4014,6 +4024,7 @@ ngx_http_proxy_v2_update_window(ngx_event_pipe_t *p)
     }
 
     s->recv_window = window;
+    s->recv_threshold = window / 2;
 
     return NGX_OK;
 }
