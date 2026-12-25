@@ -148,6 +148,8 @@ static void ngx_http_proxy_v2_close_stream(ngx_connection_t *c);
 static void ngx_http_proxy_v2_release_connection(ngx_http_proxy_v2_stream_t *s);
 static void ngx_http_proxy_v2_detach_writer(ngx_http_proxy_v2_stream_t *s);
 static ngx_int_t ngx_http_proxy_v2_save_output(ngx_http_proxy_v2_conn_t *h2c);
+static ngx_int_t ngx_http_proxy_v2_cancel(ngx_http_proxy_v2_conn_t *h2c,
+    ngx_uint_t sid);
 #if (NGX_HTTP_SSL)
 static void ngx_http_proxy_v2_ssl_save_session(ngx_connection_t *c);
 #endif
@@ -1288,11 +1290,13 @@ ngx_http_proxy_v2_create_stream(ngx_http_request_t *r)
 static void
 ngx_http_proxy_v2_close_stream(ngx_connection_t *c)
 {
+    ngx_uint_t                   sid;
     ngx_http_proxy_v2_conn_t    *h2c;
     ngx_http_proxy_v2_stream_t  *s;
 
     s = (ngx_http_proxy_v2_stream_t *) c;
     h2c = s->h2c;
+    sid = s->node.key;
 
     ngx_rbtree_delete(&h2c->streams, &s->node);
     h2c->processing--;
@@ -1301,6 +1305,16 @@ ngx_http_proxy_v2_close_stream(ngx_connection_t *c)
 
     if (h2c->processing == 0) {
         ngx_http_proxy_v2_release_connection(s);
+        return;
+    }
+
+    if (!h2c->failed && s->headers_queued && !s->rst_received
+        && (!s->read.eof || !s->out_closed)
+        && sid <= h2c->last_stream_id)
+    {
+        if (ngx_http_proxy_v2_cancel(h2c, sid) != NGX_OK) {
+            ngx_http_proxy_v2_fail_connection(h2c, NGX_ERROR);
+        }
     }
 }
 
@@ -1466,6 +1480,24 @@ ngx_http_proxy_v2_save_output(ngx_http_proxy_v2_conn_t *h2c)
     cl->buf = buf;
     cl->next = NULL;
     h2c->busy = cl;
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_proxy_v2_cancel(ngx_http_proxy_v2_conn_t *h2c, ngx_uint_t sid)
+{
+    u_char  *p;
+
+    p = ngx_http_proxy_v2_queue_control_frame(h2c,
+                                              NGX_HTTP_V2_RST_STREAM_FRAME,
+                                              NGX_HTTP_V2_NO_FLAG, sid, 4);
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+
+    (void) ngx_http_v2_write_uint32(p, 8);  /* CANCEL */
 
     return NGX_OK;
 }
