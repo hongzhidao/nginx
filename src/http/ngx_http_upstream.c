@@ -2552,21 +2552,19 @@ ngx_http_upstream_process_header(ngx_http_request_t *r, ngx_http_upstream_t *u)
         return;
     }
 
-    if (!u->request_sent) {
-        if (ngx_http_upstream_test_connect(u->peer.connection) != NGX_OK) {
-            ngx_http_upstream_next(r, u, NGX_HTTP_UPSTREAM_FT_ERROR);
-            return;
-        }
-
-        /* The socket may be readable before the first send opens a stream. */
-
-        if (u->create_stream) {
-            return;
-        }
+    if (!u->request_sent
+        && ngx_http_upstream_test_connect(u->peer.connection) != NGX_OK)
+    {
+        ngx_http_upstream_next(r, u, NGX_HTTP_UPSTREAM_FT_ERROR);
+        return;
     }
 
-    if (c != u->peer.connection) {
-        /* The connection reader posts the result on the stream event. */
+    if (u->create_stream) {
+        /*
+         * The socket may be readable before the first stream is created.
+         * Leave all input to the connection reader, which posts the result
+         * on the stream event.
+         */
 
         if (u->early_hints_pending) {
             u->early_hints_pending = 0;
