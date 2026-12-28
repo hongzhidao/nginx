@@ -180,6 +180,8 @@ static ngx_int_t ngx_http_proxy_v2_queue_data(ngx_http_proxy_v2_stream_t *s,
     ngx_chain_t **ll);
 static ngx_chain_t *ngx_http_proxy_v2_create_data_frame(
     ngx_http_proxy_v2_stream_t *s, ngx_chain_t *in, size_t len);
+static ngx_chain_t *ngx_http_proxy_v2_split_buf(ngx_http_proxy_v2_conn_t *h2c,
+    ngx_buf_t *src, size_t len);
 static ngx_int_t ngx_http_proxy_v2_send_output_queue(
     ngx_http_proxy_v2_conn_t *h2c, off_t limit);
 static void ngx_http_proxy_v2_recycle_output(ngx_http_proxy_v2_conn_t *h2c,
@@ -2085,12 +2087,20 @@ ngx_http_proxy_v2_queue_data(ngx_http_proxy_v2_stream_t *s, ngx_chain_t **ll)
         if (!ngx_buf_special(b)) {
             len = (size_t) ngx_min(ngx_buf_size(b), (off_t) limit);
 
-            frame = ngx_http_proxy_v2_create_data_frame(s, in, len);
+            cl = in;
+
+            if ((off_t) len < ngx_buf_size(b)) {
+                cl = ngx_http_proxy_v2_split_buf(h2c, b, len);
+                if (cl == NULL) {
+                    return NGX_ERROR;
+                }
+            }
+
+            frame = ngx_http_proxy_v2_create_data_frame(s, cl, len);
             if (frame == NULL) {
                 return NGX_ERROR;
             }
 
-            cl = frame->next;
             cl->buf->flush = 1;
             *ll = frame;
             ll = &cl->next;
@@ -2143,14 +2153,10 @@ static ngx_chain_t *
 ngx_http_proxy_v2_create_data_frame(ngx_http_proxy_v2_stream_t *s,
     ngx_chain_t *in, size_t len)
 {
-    u_char                    *p, *start;
-    ngx_buf_t                 *b, *src;
-    ngx_chain_t               *frame, *cl;
-    ngx_http_proxy_v2_conn_t  *h2c;
+    u_char       *p;
+    ngx_chain_t  *frame;
 
-    h2c = s->h2c;
-
-    frame = ngx_http_proxy_v2_get_buf(h2c);
+    frame = ngx_http_proxy_v2_get_buf(s->h2c);
     if (frame == NULL) {
         return NULL;
     }
@@ -2159,24 +2165,26 @@ ngx_http_proxy_v2_create_data_frame(ngx_http_proxy_v2_stream_t *s,
                                         NGX_HTTP_V2_DATA_FRAME);
     *p++ = NGX_HTTP_V2_NO_FLAG;
     frame->buf->last = ngx_http_v2_write_sid(p, s->node.key);
+    frame->next = in;
 
-    if (in == NULL) {
-        return frame;
-    }
+    return frame;
+}
 
-    src = in->buf;
 
-    if ((off_t) len == ngx_buf_size(src)) {
-        frame->next = in;
-        return frame;
-    }
+/* Describe the prefix separately and leave the remainder in src. */
+
+static ngx_chain_t *
+ngx_http_proxy_v2_split_buf(ngx_http_proxy_v2_conn_t *h2c, ngx_buf_t *src,
+    size_t len)
+{
+    u_char       *start;
+    ngx_buf_t    *b;
+    ngx_chain_t  *cl;
 
     cl = ngx_chain_get_free_buf(h2c->connection->pool, &h2c->free);
     if (cl == NULL) {
         return NULL;
     }
-
-    /* Describe the prefix separately and leave the remainder in src. */
 
     b = cl->buf;
     start = b->start;
@@ -2198,9 +2206,7 @@ ngx_http_proxy_v2_create_data_frame(ngx_http_proxy_v2_stream_t *s,
         src->file_pos = b->file_last;
     }
 
-    frame->next = cl;
-
-    return frame;
+    return cl;
 }
 
 
