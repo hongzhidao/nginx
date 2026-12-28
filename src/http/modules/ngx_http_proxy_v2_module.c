@@ -177,6 +177,8 @@ static ngx_int_t ngx_http_proxy_v2_send_output_queue(
     ngx_http_proxy_v2_conn_t *h2c, off_t limit);
 static void ngx_http_proxy_v2_recycle_output(ngx_http_proxy_v2_conn_t *h2c,
     ngx_chain_t *rest);
+static ngx_int_t ngx_http_proxy_v2_start_frame(ngx_http_proxy_v2_stream_t *s,
+    ngx_buf_t *b);
 static ngx_int_t ngx_http_proxy_v2_charge_connection(
     ngx_http_proxy_v2_conn_t *h2c, size_t size);
 static ngx_int_t ngx_http_proxy_v2_process_header(ngx_http_request_t *r);
@@ -1881,6 +1883,39 @@ ngx_http_proxy_v2_recycle_output(ngx_http_proxy_v2_conn_t *h2c,
 
 
 static ngx_int_t
+ngx_http_proxy_v2_start_frame(ngx_http_proxy_v2_stream_t *s, ngx_buf_t *b)
+{
+    ngx_int_t                    rc;
+    ngx_uint_t                   sid;
+    ngx_http_proxy_v2_conn_t    *h2c;
+    ngx_http_proxy_v2_parser_t  *parser;
+
+    h2c = s->h2c;
+    parser = &h2c->parser;
+
+    rc = ngx_http_proxy_v2_parse_frame(parser, b, h2c->connection->log);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    sid = parser->stream_id;
+
+    if (sid != s->node.key && (sid || parser->type == NGX_HTTP_V2_DATA_FRAME))
+    {
+        ngx_log_error(NGX_LOG_ERR, h2c->connection->log, 0,
+                      "upstream sent invalid stream id %ui", sid);
+        return NGX_DECLINED;
+    }
+
+    if (parser->type == NGX_HTTP_V2_DATA_FRAME) {
+        return ngx_http_proxy_v2_charge_connection(h2c, parser->rest);
+    }
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
 ngx_http_proxy_v2_charge_connection(ngx_http_proxy_v2_conn_t *h2c, size_t size)
 {
     size_t  window, update;
@@ -1890,7 +1925,7 @@ ngx_http_proxy_v2_charge_connection(ngx_http_proxy_v2_conn_t *h2c, size_t size)
                       "upstream violated connection flow control, "
                       "received %uz data frame with window %uz",
                       size, h2c->recv_window);
-        return NGX_ERROR;
+        return NGX_DECLINED;
     }
 
     window = h2c->recv_window - size;
@@ -1942,7 +1977,7 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
 
         if (parser->state < ngx_http_proxy_v2_st_payload) {
 
-            rc = ngx_http_proxy_v2_parse_frame(parser, b, r->connection->log);
+            rc = ngx_http_proxy_v2_start_frame(s, b);
 
             if (rc == NGX_AGAIN) {
 
@@ -1960,7 +1995,7 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
                 return NGX_AGAIN;
             }
 
-            if (rc == NGX_ERROR) {
+            if (rc != NGX_OK) {
                 return NGX_HTTP_UPSTREAM_INVALID_HEADER;
             }
 
@@ -1968,13 +2003,6 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
                 ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                               "upstream sent unexpected http2 frame: %d",
                               parser->type);
-                return NGX_HTTP_UPSTREAM_INVALID_HEADER;
-            }
-
-            if (parser->stream_id && parser->stream_id != s->node.key) {
-                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                              "upstream sent frame for unknown stream %ui",
-                              parser->stream_id);
                 return NGX_HTTP_UPSTREAM_INVALID_HEADER;
             }
         }
@@ -2559,7 +2587,7 @@ ngx_http_proxy_v2_process_frames(ngx_http_request_t *r,
 
         if (parser->state < ngx_http_proxy_v2_st_payload) {
 
-            rc = ngx_http_proxy_v2_parse_frame(parser, b, r->connection->log);
+            rc = ngx_http_proxy_v2_start_frame(s, b);
 
             if (rc == NGX_AGAIN) {
 
@@ -2585,31 +2613,17 @@ ngx_http_proxy_v2_process_frames(ngx_http_request_t *r,
                 return NGX_AGAIN;
             }
 
-            if (rc == NGX_ERROR) {
+            if (rc != NGX_OK) {
                 return NGX_ERROR;
             }
 
             if (parser->type == NGX_HTTP_V2_DATA_FRAME) {
-
-                if (parser->stream_id != s->node.key) {
-                    ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                                  "upstream sent data frame "
-                                  "for unknown stream %ui",
-                                  parser->stream_id);
-                    return NGX_ERROR;
-                }
 
                 if (parser->rest > s->recv_window) {
                     ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                                   "upstream violated stream flow control, "
                                   "received %uz data frame with window %uz",
                                   parser->rest, s->recv_window);
-                    return NGX_ERROR;
-                }
-
-                if (ngx_http_proxy_v2_charge_connection(h2c, parser->rest)
-                    != NGX_OK)
-                {
                     return NGX_ERROR;
                 }
 
@@ -2626,13 +2640,6 @@ ngx_http_proxy_v2_process_frames(ngx_http_request_t *r,
 
                     s->recv_window = NGX_HTTP_V2_MAX_WINDOW;
                 }
-            }
-
-            if (parser->stream_id && parser->stream_id != s->node.key) {
-                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                              "upstream sent frame for unknown stream %ui",
-                              parser->stream_id);
-                return NGX_ERROR;
             }
 
             if (parser->stream_id && s->done
