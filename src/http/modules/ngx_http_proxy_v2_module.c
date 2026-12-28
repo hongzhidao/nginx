@@ -185,7 +185,9 @@ static ngx_int_t ngx_http_proxy_v2_read_payload(ngx_http_proxy_v2_stream_t *s,
     ngx_event_pipe_t *p);
 static ngx_chain_t *ngx_http_proxy_v2_get_body_buf(ngx_event_pipe_t *p);
 static ngx_int_t ngx_http_proxy_v2_read_input(ngx_event_pipe_t *p);
-static size_t ngx_http_proxy_v2_capacity(ngx_event_pipe_t *p, size_t max);
+static ngx_int_t ngx_http_proxy_v2_update_window(ngx_event_pipe_t *p);
+static size_t ngx_http_proxy_v2_window_capacity(ngx_event_pipe_t *p,
+    size_t max);
 #if (NGX_HTTP_CACHE)
 static ngx_int_t ngx_http_proxy_v2_process_cached_header(ngx_http_request_t *r);
 #endif
@@ -229,7 +231,6 @@ static ngx_int_t ngx_http_proxy_v2_send_settings_ack(
     ngx_http_proxy_v2_conn_t *h2c);
 static ngx_int_t ngx_http_proxy_v2_send_ping_ack(ngx_http_proxy_v2_conn_t *h2c,
     u_char *data);
-static ngx_int_t ngx_http_proxy_v2_update_window(ngx_event_pipe_t *p);
 static ngx_int_t ngx_http_proxy_v2_send_window_update(
     ngx_http_proxy_v2_conn_t *h2c, ngx_uint_t sid, size_t window);
 
@@ -2512,6 +2513,13 @@ ngx_http_proxy_v2_get_body_buf(ngx_event_pipe_t *p)
 }
 
 
+/*
+ * The stream must be able to accept its entire advertised window without
+ * blocking other streams.  Keep a partial buffer writable until the whole
+ * buffers alone can cover the outstanding credit.  Use the same measure
+ * of available space when returning credit after downstream writes.
+ */
+
 static ngx_int_t
 ngx_http_proxy_v2_read_input(ngx_event_pipe_t *p)
 {
@@ -2534,10 +2542,8 @@ ngx_http_proxy_v2_read_input(ngx_event_pipe_t *p)
                 break;
             }
 
-            /* Giving up the tail must not invalidate outstanding credit. */
-
             if (!s->read.eof
-                && ngx_http_proxy_v2_capacity(p, s->recv_window)
+                && ngx_http_proxy_v2_window_capacity(p, s->recv_window)
                    < s->recv_window)
             {
                 return NGX_BUSY;
@@ -2568,10 +2574,46 @@ ngx_http_proxy_v2_read_input(ngx_event_pipe_t *p)
 }
 
 
-/* Only whole buffers, including those not allocated yet, can grant credit. */
+static ngx_int_t
+ngx_http_proxy_v2_update_window(ngx_event_pipe_t *p)
+{
+    size_t                       window;
+    ngx_http_proxy_v2_stream_t  *s;
+
+    s = p->input_ctx;
+
+    if (s->read.eof) {
+        s->read.active = 0;
+        return NGX_OK;
+    }
+
+    window = ngx_http_proxy_v2_window_capacity(p, s->h2c->init_recv_window);
+
+    /* Time out reads into a partial buffer even if no whole buffers remain. */
+
+    s->read.active = (window || s->recv_window);
+
+    if (window <= s->recv_window) {
+        return NGX_OK;
+    }
+
+    if (ngx_http_proxy_v2_send_window_update(s->h2c, s->node.key,
+                                             window - s->recv_window)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    s->recv_window = window;
+
+    return NGX_OK;
+}
+
+
+/* Count both unallocated buffers and empty raw buffers, up to max bytes. */
 
 static size_t
-ngx_http_proxy_v2_capacity(ngx_event_pipe_t *p, size_t max)
+ngx_http_proxy_v2_window_capacity(ngx_event_pipe_t *p, size_t max)
 {
     size_t        n, limit;
     ngx_chain_t  *cl;
@@ -3874,42 +3916,6 @@ ngx_http_proxy_v2_send_ping_ack(ngx_http_proxy_v2_conn_t *h2c, u_char *data)
     }
 
     ngx_memcpy(p, data, 8);
-
-    return NGX_OK;
-}
-
-
-static ngx_int_t
-ngx_http_proxy_v2_update_window(ngx_event_pipe_t *p)
-{
-    size_t                       window;
-    ngx_http_proxy_v2_stream_t  *s;
-
-    s = p->input_ctx;
-
-    if (s->read.eof) {
-        s->read.active = 0;
-        return NGX_OK;
-    }
-
-    window = ngx_http_proxy_v2_capacity(p, s->h2c->init_recv_window);
-
-    /* Time out reads into a partial buffer even if no whole buffers remain. */
-
-    s->read.active = (window || s->recv_window);
-
-    if (window <= s->recv_window) {
-        return NGX_OK;
-    }
-
-    if (ngx_http_proxy_v2_send_window_update(s->h2c, s->node.key,
-                                             window - s->recv_window)
-        != NGX_OK)
-    {
-        return NGX_ERROR;
-    }
-
-    s->recv_window = window;
 
     return NGX_OK;
 }
