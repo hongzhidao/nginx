@@ -2197,9 +2197,7 @@ ngx_http_proxy_v2_process_frames(ngx_http_request_t *r,
                 ctx->recv_window -= parser->rest;
                 h2c->recv_window -= parser->rest;
 
-                if (h2c->recv_window < NGX_HTTP_V2_MAX_WINDOW / 4
-                    || ctx->recv_window < NGX_HTTP_V2_MAX_WINDOW / 4)
-                {
+                if (h2c->recv_window < NGX_HTTP_V2_MAX_WINDOW / 4) {
                     if (ngx_http_proxy_v2_send_window_update(h2c, 0,
                                      NGX_HTTP_V2_MAX_WINDOW - h2c->recv_window)
                         != NGX_OK)
@@ -2208,7 +2206,9 @@ ngx_http_proxy_v2_process_frames(ngx_http_request_t *r,
                     }
 
                     h2c->recv_window = NGX_HTTP_V2_MAX_WINDOW;
+                }
 
+                if (ctx->recv_window < NGX_HTTP_V2_MAX_WINDOW / 4) {
                     if (ngx_http_proxy_v2_send_window_update(h2c, ctx->id,
                                      NGX_HTTP_V2_MAX_WINDOW - ctx->recv_window)
                         != NGX_OK)
