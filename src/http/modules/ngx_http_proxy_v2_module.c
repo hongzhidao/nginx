@@ -3978,7 +3978,7 @@ ngx_http_proxy_v2_send_settings_ack(ngx_http_proxy_v2_conn_t *h2c)
     if (h2c->free == NULL && h2c->settings++ > 1000) {
         ngx_log_error(NGX_LOG_ERR, h2c->connection->log, 0,
                       "upstream sent too many settings frames");
-        return NGX_ERROR;
+        return NGX_DECLINED;
     }
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, h2c->connection->log, 0,
@@ -3999,7 +3999,7 @@ ngx_http_proxy_v2_send_ping_ack(ngx_http_proxy_v2_conn_t *h2c, u_char *data)
     if (h2c->free == NULL && h2c->pings++ > 1000) {
         ngx_log_error(NGX_LOG_ERR, h2c->connection->log, 0,
                       "upstream sent too many ping frames");
-        return NGX_ERROR;
+        return NGX_DECLINED;
     }
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, h2c->connection->log, 0,
