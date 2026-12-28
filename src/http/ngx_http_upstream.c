@@ -51,8 +51,6 @@ static void ngx_http_upstream_send_request_handler(ngx_http_request_t *r,
 static void ngx_http_upstream_read_request_handler(ngx_http_request_t *r);
 static void ngx_http_upstream_process_header(ngx_http_request_t *r,
     ngx_http_upstream_t *u);
-static ngx_int_t ngx_http_upstream_init_header_buffer(ngx_http_request_t *r,
-    ngx_http_upstream_t *u);
 static ngx_int_t ngx_http_upstream_process_early_hints(ngx_http_request_t *r,
     ngx_http_upstream_t *u);
 static void ngx_http_upstream_early_hints_writer(ngx_http_request_t *r);
@@ -2151,6 +2149,7 @@ ngx_http_upstream_reinit(ngx_http_request_t *r, ngx_http_upstream_t *u)
     }
 
     u->early_hints_length = 0;
+    u->early_hints_pending = 0;
     u->keepalive = 0;
     u->upgrade = 0;
     u->error = 0;
@@ -2566,9 +2565,18 @@ ngx_http_upstream_process_header(ngx_http_request_t *r, ngx_http_upstream_t *u)
         }
     }
 
-    /* The connection reader may have rejected the stream before headers. */
+    if (u->header_result != NGX_AGAIN || u->early_hints_pending) {
+        /* The connection reader posts the result on the stream event. */
 
-    if (u->header_result != NGX_AGAIN) {
+        if (u->early_hints_pending) {
+            u->early_hints_pending = 0;
+
+            rc = ngx_http_upstream_process_early_hints(r, u);
+            if (rc != NGX_OK) {
+                goto done;
+            }
+        }
+
         rc = u->header_result;
         goto done;
     }
@@ -2591,17 +2599,8 @@ ngx_http_upstream_process_header(ngx_http_request_t *r, ngx_http_upstream_t *u)
         n = c->recv(c, u->buffer.last, u->buffer.end - u->buffer.last);
 
         if (n == NGX_AGAIN) {
-#if 0
-            ngx_add_timer(rev, u->read_timeout);
-#endif
-
-            if (ngx_handle_read_event(c->read, 0) != NGX_OK) {
-                ngx_http_upstream_finalize_request(r, u,
-                                               NGX_HTTP_INTERNAL_SERVER_ERROR);
-                return;
-            }
-
-            return;
+            rc = NGX_AGAIN;
+            break;
         }
 
         if (n == 0) {
@@ -2666,6 +2665,24 @@ again:
 
 done:
 
+    if (rc == NGX_AGAIN) {
+#if 0
+        ngx_add_timer(rev, u->read_timeout);
+#endif
+
+        if (ngx_handle_read_event(c->read, 0) != NGX_OK) {
+            ngx_http_upstream_finalize_request(r, u,
+                                               NGX_HTTP_INTERNAL_SERVER_ERROR);
+        }
+
+        return;
+    }
+
+    if (rc == NGX_ABORT) {
+        ngx_http_upstream_next(r, u, NGX_HTTP_UPSTREAM_FT_ERROR);
+        return;
+    }
+
     if (rc == NGX_HTTP_UPSTREAM_INVALID_HEADER) {
         ngx_http_upstream_next(r, u, NGX_HTTP_UPSTREAM_FT_INVALID_HEADER);
         return;
@@ -2711,7 +2728,7 @@ done:
 }
 
 
-static ngx_int_t
+ngx_int_t
 ngx_http_upstream_init_header_buffer(ngx_http_request_t *r,
     ngx_http_upstream_t *u)
 {
