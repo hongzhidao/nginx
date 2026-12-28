@@ -186,6 +186,9 @@ static ngx_int_t ngx_http_proxy_v2_charge_connection(
 static ngx_int_t ngx_http_proxy_v2_process_frame(ngx_http_proxy_v2_conn_t *h2c);
 static ngx_int_t ngx_http_proxy_v2_pass_frame(ngx_http_proxy_v2_stream_t *s);
 static ngx_int_t ngx_http_proxy_v2_process_header(ngx_http_request_t *r);
+#if (NGX_HTTP_CACHE)
+static ngx_int_t ngx_http_proxy_v2_process_cached_header(ngx_http_request_t *r);
+#endif
 static ngx_int_t ngx_http_proxy_v2_process_header_block(ngx_http_request_t *r,
     ngx_http_proxy_v2_parser_t *parser, ngx_buf_t *b);
 static ngx_int_t ngx_http_proxy_v2_filter_init(void *data);
@@ -2248,25 +2251,16 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
     ngx_buf_t                   *b;
     ngx_http_proxy_v2_parser_t  *parser;
     ngx_http_proxy_v2_stream_t  *s;
-#if (NGX_HTTP_CACHE)
-    ngx_http_proxy_v2_parser_t   cached;
-#endif
-
-    b = &r->upstream->buffer;
 
 #if (NGX_HTTP_CACHE)
     if (r->cached) {
-        /* The cache supplies the entire header block in one call. */
-        s = NULL;
-        ngx_memzero(&cached, sizeof(ngx_http_proxy_v2_parser_t));
-        parser = &cached;
-
-    } else
-#endif
-    {
-        s = (ngx_http_proxy_v2_stream_t *) r->upstream->connection;
-        parser = &s->parser;
+        return ngx_http_proxy_v2_process_cached_header(r);
     }
+#endif
+
+    b = &r->upstream->buffer;
+    s = (ngx_http_proxy_v2_stream_t *) r->upstream->connection;
+    parser = &s->parser;
 
     for ( ;; ) {
         if (parser->state == ngx_http_proxy_v2_st_start) {
@@ -2282,16 +2276,6 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
             }
         }
 
-        if (parser->type != NGX_HTTP_V2_HEADERS_FRAME
-            && parser->type != NGX_HTTP_V2_CONTINUATION_FRAME)
-        {
-            if (ngx_http_proxy_v2_skip_frame(parser, b) == NGX_AGAIN) {
-                return NGX_AGAIN;
-            }
-
-            continue;
-        }
-
         rc = ngx_http_proxy_v2_process_header_block(r, parser, b);
 
         if (rc == NGX_DONE) {
@@ -2304,13 +2288,61 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
             return NGX_HTTP_UPSTREAM_INVALID_HEADER;
         }
 
-        if (s && rc == NGX_OK && parser->end_stream) {
+        if (rc == NGX_OK && parser->end_stream) {
             s->done = 1;
         }
 
         return rc;
     }
 }
+
+
+#if (NGX_HTTP_CACHE)
+
+static ngx_int_t
+ngx_http_proxy_v2_process_cached_header(ngx_http_request_t *r)
+{
+    ngx_int_t                    rc;
+    ngx_buf_t                   *b;
+    ngx_http_proxy_v2_parser_t   parser;
+
+    /* A cached response may be replayed while a live stream is attached. */
+
+    b = &r->upstream->buffer;
+    ngx_memzero(&parser, sizeof(ngx_http_proxy_v2_parser_t));
+
+    for ( ;; ) {
+        rc = ngx_http_proxy_v2_parse_frame(&parser, b, r->connection->log);
+        if (rc != NGX_OK) {
+            return NGX_HTTP_UPSTREAM_INVALID_HEADER;
+        }
+
+        if (parser.type == NGX_HTTP_V2_DATA_FRAME) {
+            return NGX_HTTP_UPSTREAM_INVALID_HEADER;
+        }
+
+        if (parser.type != NGX_HTTP_V2_HEADERS_FRAME
+            && parser.type != NGX_HTTP_V2_CONTINUATION_FRAME)
+        {
+            if (ngx_http_proxy_v2_skip_frame(&parser, b) != NGX_OK) {
+                return NGX_HTTP_UPSTREAM_INVALID_HEADER;
+            }
+
+            continue;
+        }
+
+        parser.frame_state = 0;
+        rc = ngx_http_proxy_v2_process_header_block(r, &parser, b);
+
+        if (rc == NGX_DONE) {
+            continue;
+        }
+
+        return (rc == NGX_AGAIN) ? NGX_HTTP_UPSTREAM_INVALID_HEADER : rc;
+    }
+}
+
+#endif
 
 
 static ngx_int_t
