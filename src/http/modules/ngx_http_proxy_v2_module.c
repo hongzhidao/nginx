@@ -138,6 +138,9 @@ typedef struct {
 
 static ngx_int_t ngx_http_proxy_v2_create_request(ngx_http_request_t *r);
 static ngx_int_t ngx_http_proxy_v2_reinit_request(ngx_http_request_t *r);
+static ngx_uint_t ngx_http_proxy_v2_fixed_identity(
+    ngx_http_proxy_loc_conf_t *plcf, ngx_uint_t ssl);
+static ngx_uint_t ngx_http_proxy_v2_can_share_connection(ngx_connection_t *c);
 static ngx_inline ngx_uint_t ngx_http_proxy_v2_can_open_stream(
     ngx_http_proxy_v2_conn_t *h2c);
 static ngx_http_proxy_v2_conn_t *ngx_http_proxy_v2_init_connection(
@@ -357,6 +360,10 @@ ngx_http_proxy_v2_handler(ngx_http_request_t *r)
     u->close_stream = ngx_http_proxy_v2_close_stream;
     u->abort_request = ngx_http_proxy_v2_abort_request;
     u->finalize_request = ngx_http_proxy_v2_finalize_request;
+
+    if (ngx_http_proxy_v2_fixed_identity(plcf, u->ssl)) {
+        u->can_share_connection = ngx_http_proxy_v2_can_share_connection;
+    }
 
     if (plcf->redirects) {
         u->rewrite_redirect = ngx_http_proxy_rewrite_redirect;
@@ -1134,6 +1141,46 @@ ngx_http_proxy_v2_reinit_request(ngx_http_request_t *r)
 }
 
 
+/* Sharing a configuration must imply the same bind address and TLS identity. */
+
+static ngx_uint_t
+ngx_http_proxy_v2_fixed_identity(ngx_http_proxy_loc_conf_t *plcf,
+    ngx_uint_t ssl)
+{
+    ngx_http_upstream_conf_t  *conf;
+
+    conf = &plcf->upstream;
+
+    if (conf->local && conf->local->value) {
+        return 0;
+    }
+
+#if (NGX_HTTP_SSL)
+    if (ssl && (plcf->proxy_lengths
+                || (conf->ssl_name && conf->ssl_name->lengths)
+                || (conf->ssl_certificate && conf->ssl_certificate->lengths)
+                || (conf->ssl_certificate_key
+                    && conf->ssl_certificate_key->lengths)))
+    {
+        return 0;
+    }
+#endif
+
+    return 1;
+}
+
+
+static ngx_uint_t
+ngx_http_proxy_v2_can_share_connection(ngx_connection_t *c)
+{
+    ngx_http_proxy_v2_conn_t  *h2c;
+
+    h2c = c->data;
+
+    return ngx_http_proxy_v2_can_open_stream(h2c) && !h2c->writing;
+}
+
+
 static ngx_inline ngx_uint_t
 ngx_http_proxy_v2_can_open_stream(ngx_http_proxy_v2_conn_t *h2c)
 {
@@ -1263,9 +1310,14 @@ ngx_http_proxy_v2_create_stream(ngx_http_request_t *r)
     pc = r->upstream->peer.connection;
     c = &stream->connection;
 
-    h2c = ngx_http_proxy_v2_init_connection(r);
-    if (h2c == NULL) {
-        return NULL;
+    if (r->upstream->shared) {
+        h2c = pc->data;
+
+    } else {
+        h2c = ngx_http_proxy_v2_init_connection(r);
+        if (h2c == NULL) {
+            return NULL;
+        }
     }
 
     stream->h2c = h2c;
