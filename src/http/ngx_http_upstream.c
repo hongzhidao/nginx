@@ -3664,17 +3664,21 @@ ngx_http_upstream_send_response(ngx_http_request_t *r, ngx_http_upstream_t *u)
     }
 #endif
 
-    p->preread_bufs = ngx_alloc_chain_link(r->pool);
-    if (p->preread_bufs == NULL) {
-        ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
-        return;
+    if (p->read_input == NULL) {
+        p->preread_bufs = ngx_alloc_chain_link(r->pool);
+        if (p->preread_bufs == NULL) {
+            ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
+            return;
+        }
+
+        p->preread_bufs->buf = &u->buffer;
+        p->preread_bufs->next = NULL;
+        u->buffer.recycled = 1;
+
+        /* The pipe advances last as if it had read these bytes itself. */
+        p->preread_size = u->buffer.last - u->buffer.pos;
+        u->buffer.last = u->buffer.pos;
     }
-
-    p->preread_bufs->buf = &u->buffer;
-    p->preread_bufs->next = NULL;
-    u->buffer.recycled = 1;
-
-    p->preread_size = u->buffer.last - u->buffer.pos;
 
     if (u->cacheable) {
 
@@ -3692,12 +3696,6 @@ ngx_http_upstream_send_response(ngx_http_request_t *r, ngx_http_upstream_t *u)
 
     /* TODO: p->free_bufs = 0 if use ngx_create_chain_of_bufs() */
     p->free_bufs = 1;
-
-    /*
-     * event_pipe would do u->buffer.last += p->preread_size
-     * as though these bytes were read
-     */
-    u->buffer.last = u->buffer.pos;
 
     if (u->conf->cyclic_temp_file) {
 
