@@ -2046,34 +2046,16 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
             }
         }
 
-        /* frame payload */
-
-        rc = ngx_http_proxy_v2_process_control_frame(s->h2c, s, b);
-
-        if (rc == NGX_AGAIN) {
-            return NGX_AGAIN;
-        }
-
-        if (rc == NGX_ERROR) {
-            return NGX_HTTP_UPSTREAM_INVALID_HEADER;
-        }
-
-        if (rc == NGX_OK) {
-            continue;
-        }
-
         if (parser->type != NGX_HTTP_V2_HEADERS_FRAME
             && parser->type != NGX_HTTP_V2_CONTINUATION_FRAME)
         {
-            /* priority, unknown frames */
-
-            rc = ngx_http_proxy_v2_skip_frame(parser, b);
-
-            if (rc == NGX_AGAIN) {
-                return NGX_AGAIN;
+            rc = ngx_http_proxy_v2_process_control_frame(s->h2c, s, b);
+            if (rc == NGX_OK) {
+                continue;
             }
 
-            continue;
+            return (rc == NGX_DECLINED) ? NGX_HTTP_UPSTREAM_INVALID_HEADER
+                                         : rc;
         }
 
         rc = ngx_http_proxy_v2_process_header_block(r, parser, b);
@@ -2431,10 +2413,6 @@ ngx_http_proxy_v2_process_frames(ngx_http_proxy_v2_stream_t *s, ngx_buf_t *b)
 
         default:
             rc = ngx_http_proxy_v2_process_control_frame(s->h2c, s, b);
-            if (rc == NGX_DECLINED) {
-                rc = ngx_http_proxy_v2_skip_frame(parser, b);
-            }
-
             break;
         }
 
@@ -2799,14 +2777,14 @@ ngx_http_proxy_v2_process_control_frame(ngx_http_proxy_v2_conn_t *h2c,
             ngx_log_error(NGX_LOG_ERR, h2c->connection->log, 0,
                           "upstream rejected request with error %ui",
                           parser->error);
-            return NGX_ERROR;
+            return NGX_DECLINED;
         }
 
         if (s->rst_received) {
             ngx_log_error(NGX_LOG_ERR, h2c->connection->log, 0,
                           "upstream sent frame for closed stream %ui",
                           parser->stream_id);
-            return NGX_ERROR;
+            return NGX_DECLINED;
         }
 
         s->rst_received = 1;
@@ -2837,7 +2815,7 @@ ngx_http_proxy_v2_process_control_frame(ngx_http_proxy_v2_conn_t *h2c,
                           "last stream id: %ui", parser->error,
                           h2c->last_stream_id);
 
-            return NGX_ERROR;
+            return NGX_DECLINED;
         }
 
         return NGX_OK;
@@ -2854,10 +2832,10 @@ ngx_http_proxy_v2_process_control_frame(ngx_http_proxy_v2_conn_t *h2c,
     case NGX_HTTP_V2_PUSH_PROMISE_FRAME:
         ngx_log_error(NGX_LOG_ERR, h2c->connection->log, 0,
                       "upstream sent unexpected push promise frame");
-        return NGX_ERROR;
+        return NGX_DECLINED;
 
     default:
-        return NGX_DECLINED;
+        return ngx_http_proxy_v2_skip_frame(parser, b);
     }
 }
 
@@ -3683,7 +3661,7 @@ ngx_http_proxy_v2_parse_rst_stream(ngx_http_proxy_v2_parser_t *parser,
                           "upstream sent rst stream frame "
                           "with invalid length: %uz",
                           parser->rest);
-            return NGX_ERROR;
+            return NGX_DECLINED;
         }
     }
 
@@ -3770,7 +3748,7 @@ ngx_http_proxy_v2_parse_goaway(ngx_http_proxy_v2_parser_t *parser, ngx_buf_t *b,
                           "upstream sent goaway frame "
                           "with non-zero stream id: %ui",
                           parser->stream_id);
-            return NGX_ERROR;
+            return NGX_DECLINED;
         }
 
         if (parser->rest < 8) {
@@ -3778,7 +3756,7 @@ ngx_http_proxy_v2_parse_goaway(ngx_http_proxy_v2_parser_t *parser, ngx_buf_t *b,
                           "upstream sent goaway frame "
                           "with invalid length: %uz",
                           parser->rest);
-            return NGX_ERROR;
+            return NGX_DECLINED;
         }
     }
 
@@ -3887,7 +3865,7 @@ ngx_http_proxy_v2_parse_window_update(ngx_http_proxy_v2_conn_t *h2c,
                           "upstream sent window update frame "
                           "with invalid length: %uz",
                           parser->rest);
-            return NGX_ERROR;
+            return NGX_DECLINED;
         }
     }
 
@@ -3939,7 +3917,7 @@ ngx_http_proxy_v2_parse_window_update(ngx_http_proxy_v2_conn_t *h2c,
     if (parser->window_update == 0) {
         ngx_log_error(NGX_LOG_ERR, log, 0,
                       "upstream sent zero window update");
-        return NGX_ERROR;
+        return NGX_DECLINED;
     }
 
     if (parser->stream_id) {
@@ -3949,7 +3927,7 @@ ngx_http_proxy_v2_parse_window_update(ngx_http_proxy_v2_conn_t *h2c,
         {
             ngx_log_error(NGX_LOG_ERR, log, 0,
                           "upstream sent too large window update");
-            return NGX_ERROR;
+            return NGX_DECLINED;
         }
 
         s->send_window += parser->window_update;
@@ -3959,7 +3937,7 @@ ngx_http_proxy_v2_parse_window_update(ngx_http_proxy_v2_conn_t *h2c,
         if (parser->window_update > NGX_HTTP_V2_MAX_WINDOW - h2c->send_window) {
             ngx_log_error(NGX_LOG_ERR, log, 0,
                           "upstream sent too large window update");
-            return NGX_ERROR;
+            return NGX_DECLINED;
         }
 
         h2c->send_window += parser->window_update;
@@ -4010,7 +3988,7 @@ ngx_http_proxy_v2_parse_settings(ngx_http_proxy_v2_conn_t *h2c, ngx_buf_t *b)
                           "upstream sent settings frame "
                           "with non-zero stream id: %ui",
                           parser->stream_id);
-            return NGX_ERROR;
+            return NGX_DECLINED;
         }
 
         if (parser->flags & NGX_HTTP_V2_ACK_FLAG) {
@@ -4022,7 +4000,7 @@ ngx_http_proxy_v2_parse_settings(ngx_http_proxy_v2_conn_t *h2c, ngx_buf_t *b)
                               "upstream sent settings frame "
                               "with ack flag and non-zero length: %uz",
                               parser->rest);
-                return NGX_ERROR;
+                return NGX_DECLINED;
             }
 
             parser->state = ngx_http_proxy_v2_st_start;
@@ -4035,7 +4013,7 @@ ngx_http_proxy_v2_parse_settings(ngx_http_proxy_v2_conn_t *h2c, ngx_buf_t *b)
                           "upstream sent settings frame "
                           "with invalid length: %uz",
                           parser->rest);
-            return NGX_ERROR;
+            return NGX_DECLINED;
         }
     }
 
@@ -4093,7 +4071,7 @@ ngx_http_proxy_v2_parse_settings(ngx_http_proxy_v2_conn_t *h2c, ngx_buf_t *b)
                 if (ngx_http_proxy_v2_adjust_windows(h2c, parser->setting_value)
                     != NGX_OK)
                 {
-                    return NGX_ERROR;
+                    return NGX_DECLINED;
                 }
                 break;
             }
@@ -4193,7 +4171,7 @@ ngx_http_proxy_v2_parse_ping(ngx_http_proxy_v2_conn_t *h2c, ngx_buf_t *b)
                           "upstream sent ping frame "
                           "with non-zero stream id: %ui",
                           parser->stream_id);
-            return NGX_ERROR;
+            return NGX_DECLINED;
         }
 
         if (parser->rest != 8) {
@@ -4201,13 +4179,13 @@ ngx_http_proxy_v2_parse_ping(ngx_http_proxy_v2_conn_t *h2c, ngx_buf_t *b)
                           "upstream sent ping frame "
                           "with invalid length: %uz",
                           parser->rest);
-            return NGX_ERROR;
+            return NGX_DECLINED;
         }
 
         if (parser->flags & NGX_HTTP_V2_ACK_FLAG) {
             ngx_log_error(NGX_LOG_ERR, log, 0,
                           "upstream sent ping frame with ack flag");
-            return NGX_ERROR;
+            return NGX_DECLINED;
         }
     }
 
