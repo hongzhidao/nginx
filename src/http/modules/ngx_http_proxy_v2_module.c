@@ -1831,7 +1831,6 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
     u_char                      *pos;
     ngx_int_t                    rc;
     ngx_buf_t                   *b;
-    ngx_http_proxy_v2_ctx_t     *ctx;
     ngx_http_proxy_v2_parser_t  *parser;
     ngx_http_proxy_v2_stream_t  *s;
 
@@ -1930,15 +1929,10 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
             continue;
         }
 
-        if (rc == NGX_HTTP_UPSTREAM_EARLY_HINTS) {
-            if (parser->end_stream) {
-                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                              "upstream prematurely closed stream");
-                return NGX_HTTP_UPSTREAM_INVALID_HEADER;
-            }
-
-            ctx = ngx_http_get_module_ctx(r, ngx_http_proxy_v2_module);
-            ctx->status = 0;
+        if (rc == NGX_HTTP_UPSTREAM_EARLY_HINTS && parser->end_stream) {
+            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                          "upstream prematurely closed stream");
+            return NGX_HTTP_UPSTREAM_INVALID_HEADER;
         }
 
         if (rc == NGX_OK && parser->end_stream) {
@@ -2021,7 +2015,7 @@ ngx_http_proxy_v2_process_header_block(ngx_http_request_t *r,
 
         rc = ngx_http_proxy_v2_parse_header(r, ctx, parser, b);
 
-        if (rc == NGX_AGAIN || rc == NGX_DONE) {
+        if (rc == NGX_AGAIN || rc == NGX_DONE || rc == NGX_ERROR) {
             return rc;
         }
 
@@ -2129,6 +2123,7 @@ ngx_http_proxy_v2_process_header_block(ngx_http_request_t *r,
                            "http proxy header done");
 
             if (u->headers_in.status_n == NGX_HTTP_EARLY_HINTS) {
+                ctx->status = 0;
                 return NGX_HTTP_UPSTREAM_EARLY_HINTS;
             }
 
@@ -2158,7 +2153,7 @@ ngx_http_proxy_v2_process_trailers(ngx_http_request_t *r,
     for ( ;; ) {
         rc = ngx_http_proxy_v2_parse_header(r, ctx, parser, b);
 
-        if (rc == NGX_AGAIN || rc == NGX_DONE) {
+        if (rc == NGX_AGAIN || rc == NGX_DONE || rc == NGX_ERROR) {
             return rc;
         }
 
@@ -2172,7 +2167,7 @@ ngx_http_proxy_v2_process_trailers(ngx_http_request_t *r,
         if (rc != NGX_OK) {
             ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                           "upstream sent invalid trailer");
-            return NGX_ERROR;
+            return NGX_DECLINED;
         }
 
         ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
@@ -2183,7 +2178,7 @@ ngx_http_proxy_v2_process_trailers(ngx_http_request_t *r,
             ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                           "upstream sent invalid trailer \"%V: %V\"",
                           &ctx->name, &ctx->value);
-            return NGX_ERROR;
+            return NGX_DECLINED;
         }
 
         h = ngx_list_push(&r->upstream->headers_in.trailers);
@@ -2938,7 +2933,7 @@ ngx_http_proxy_v2_parse_header(ngx_http_request_t *r,
                               "upstream sent headers frame "
                               "with invalid length: %uz",
                               parser->rest);
-                return NGX_ERROR;
+                return NGX_DECLINED;
             }
 
             if (parser->flags & NGX_HTTP_V2_PADDED_FLAG) {
@@ -3047,7 +3042,7 @@ ngx_http_proxy_v2_parse_header(ngx_http_request_t *r,
                           "upstream sent http2 frame with too long "
                           "padding: %d in frame %uz",
                           parser->padding, parser->rest);
-            return NGX_ERROR;
+            return NGX_DECLINED;
         }
 
         parser->frame_state = sw_fragment;
@@ -3072,7 +3067,7 @@ ngx_http_proxy_v2_parse_header(ngx_http_request_t *r,
     if (ctx->fragment_state) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                       "upstream sent truncated http2 header");
-        return NGX_ERROR;
+        return NGX_DECLINED;
     }
 
     return NGX_HTTP_PARSE_HEADER_DONE;
@@ -3150,7 +3145,7 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
                     ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                                   "upstream sent invalid http2 "
                                   "table index: %ui", index);
-                    return NGX_ERROR;
+                    return NGX_DECLINED;
                 }
 
                 ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
@@ -3194,7 +3189,7 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
                     ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                                   "upstream sent invalid http2 "
                                   "table index: %ui", index);
-                    return NGX_ERROR;
+                    return NGX_DECLINED;
                 }
 
                 ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
@@ -3228,7 +3223,7 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
                                   "upstream sent invalid http2 "
                                   "dynamic table size update: %ui",
                                   size_update);
-                    return NGX_ERROR;
+                    return NGX_DECLINED;
                 }
 
                 ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
@@ -3351,14 +3346,14 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
                 ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                               "upstream sent http2 table index "
                               "with continuation flag");
-                return NGX_ERROR;
+                return NGX_DECLINED;
             }
 
             if (ctx->index > 61) {
                 ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                               "upstream sent invalid http2 "
                               "table index: %ui", ctx->index);
-                return NGX_ERROR;
+                return NGX_DECLINED;
             }
 
             ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
@@ -3380,7 +3375,7 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
                 ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                               "upstream sent zero http2 "
                               "header name length");
-                return NGX_ERROR;
+                return NGX_DECLINED;
             }
 
             state = sw_name;
@@ -3415,7 +3410,7 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
                 ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                               "upstream sent too large http2 "
                               "header name length");
-                return NGX_ERROR;
+                return NGX_DECLINED;
             }
 
             state = sw_name;
@@ -3430,7 +3425,7 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
                               "upstream sent too large http2 "
                               "header name length: %uz",
                               ctx->name.len);
-                return NGX_ERROR;
+                return NGX_DECLINED;
             }
 
             ctx->name.data = ngx_pnalloc(r->pool, ctx->name.len + 1);
@@ -3467,7 +3462,7 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
                 {
                     ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                                   "upstream sent invalid encoded header");
-                    return NGX_ERROR;
+                    return NGX_DECLINED;
                 }
 
                 ctx->name.len = ctx->field_end - ctx->name.data;
@@ -3532,7 +3527,7 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
                 ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                               "upstream sent too large http2 "
                               "header value length");
-                return NGX_ERROR;
+                return NGX_DECLINED;
             }
 
             state = sw_value;
@@ -3547,7 +3542,7 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
                               "upstream sent too large http2 "
                               "header value length: %uz",
                               ctx->value.len);
-                return NGX_ERROR;
+                return NGX_DECLINED;
             }
 
             ctx->value.data = ngx_pnalloc(r->pool, ctx->value.len + 1);
@@ -3584,7 +3579,7 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
                 {
                     ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                                   "upstream sent invalid encoded header");
-                    return NGX_ERROR;
+                    return NGX_DECLINED;
                 }
 
                 ctx->value.len = ctx->field_end - ctx->value.data;
@@ -3628,7 +3623,7 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
                 ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                               "upstream sent invalid header: \"%V: %V\"",
                               &ctx->name, &ctx->value);
-                return NGX_ERROR;
+                return NGX_DECLINED;
             }
         }
 
@@ -3639,7 +3634,7 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
                 ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                               "upstream sent invalid header: \"%V: %V\"",
                               &ctx->name, &ctx->value);
-                return NGX_ERROR;
+                return NGX_DECLINED;
             }
         }
 
@@ -3648,7 +3643,7 @@ ngx_http_proxy_v2_parse_fragment(ngx_http_request_t *r,
         if (len > ctx->header_limit) {
             ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                           "upstream sent too large http2 header");
-            return NGX_ERROR;
+            return NGX_DECLINED;
         }
 
         ctx->header_limit -= len;
