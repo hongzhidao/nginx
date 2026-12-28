@@ -173,6 +173,9 @@ static void ngx_http_proxy_v2_recycle_output(ngx_http_proxy_v2_conn_t *h2c,
 static ngx_int_t ngx_http_proxy_v2_charge_connection(
     ngx_http_proxy_v2_conn_t *h2c, size_t size);
 static ngx_int_t ngx_http_proxy_v2_process_header(ngx_http_request_t *r);
+#if (NGX_HTTP_CACHE)
+static ngx_int_t ngx_http_proxy_v2_process_cached_header(ngx_http_request_t *r);
+#endif
 static ngx_int_t ngx_http_proxy_v2_process_header_block(ngx_http_request_t *r,
     ngx_http_proxy_v2_parser_t *parser, ngx_buf_t *b);
 static ngx_int_t ngx_http_proxy_v2_process_trailers(ngx_http_request_t *r,
@@ -1831,9 +1834,6 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
     ngx_http_proxy_v2_ctx_t     *ctx;
     ngx_http_proxy_v2_parser_t  *parser;
     ngx_http_proxy_v2_stream_t  *s;
-#if (NGX_HTTP_CACHE)
-    ngx_http_proxy_v2_parser_t   cached;
-#endif
 
     b = &r->upstream->buffer;
     pos = b->pos;
@@ -1846,17 +1846,12 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
 
 #if (NGX_HTTP_CACHE)
     if (r->cached) {
-        /* The cache supplies the entire header block in one call. */
-        ngx_memzero(&cached, sizeof(ngx_http_proxy_v2_parser_t));
-        parser = &cached;
-        s = NULL;
-
-    } else
-#endif
-    {
-        s = (ngx_http_proxy_v2_stream_t *) r->upstream->connection;
-        parser = &s->h2c->parser;
+        return ngx_http_proxy_v2_process_cached_header(r);
     }
+#endif
+
+    s = (ngx_http_proxy_v2_stream_t *) r->upstream->connection;
+    parser = &s->h2c->parser;
 
     for ( ;; ) {
 
@@ -1891,7 +1886,7 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
                 return NGX_HTTP_UPSTREAM_INVALID_HEADER;
             }
 
-            if (s && parser->stream_id && parser->stream_id != s->node.key) {
+            if (parser->stream_id && parser->stream_id != s->node.key) {
                 ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                               "upstream sent frame for unknown stream %ui",
                               parser->stream_id);
@@ -1901,21 +1896,18 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
 
         /* frame payload */
 
-        if (s) {
+        rc = ngx_http_proxy_v2_process_control_frame(s->h2c, s, b);
 
-            rc = ngx_http_proxy_v2_process_control_frame(s->h2c, s, b);
+        if (rc == NGX_AGAIN) {
+            return NGX_AGAIN;
+        }
 
-            if (rc == NGX_AGAIN) {
-                return NGX_AGAIN;
-            }
+        if (rc == NGX_ERROR) {
+            return NGX_HTTP_UPSTREAM_INVALID_HEADER;
+        }
 
-            if (rc == NGX_ERROR) {
-                return NGX_HTTP_UPSTREAM_INVALID_HEADER;
-            }
-
-            if (rc == NGX_OK) {
-                continue;
-            }
+        if (rc == NGX_OK) {
+            continue;
         }
 
         if (parser->type != NGX_HTTP_V2_HEADERS_FRAME
@@ -1949,7 +1941,7 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
             ctx->status = 0;
         }
 
-        if (s && rc == NGX_OK && parser->end_stream) {
+        if (rc == NGX_OK && parser->end_stream) {
             s->done = 1;
 
             /* A header-only response may leave unread frames. */
@@ -1959,6 +1951,53 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
         return rc;
     }
 }
+
+
+#if (NGX_HTTP_CACHE)
+
+static ngx_int_t
+ngx_http_proxy_v2_process_cached_header(ngx_http_request_t *r)
+{
+    ngx_int_t                    rc;
+    ngx_buf_t                   *b;
+    ngx_http_proxy_v2_parser_t   parser;
+
+    /* A cached response may be replayed while a live stream is attached. */
+
+    b = &r->upstream->buffer;
+    ngx_memzero(&parser, sizeof(ngx_http_proxy_v2_parser_t));
+
+    for ( ;; ) {
+        rc = ngx_http_proxy_v2_parse_frame(&parser, b, r->connection->log);
+        if (rc != NGX_OK) {
+            return NGX_HTTP_UPSTREAM_INVALID_HEADER;
+        }
+
+        if (parser.type == NGX_HTTP_V2_DATA_FRAME) {
+            return NGX_HTTP_UPSTREAM_INVALID_HEADER;
+        }
+
+        if (parser.type != NGX_HTTP_V2_HEADERS_FRAME
+            && parser.type != NGX_HTTP_V2_CONTINUATION_FRAME)
+        {
+            if (ngx_http_proxy_v2_skip_frame(&parser, b) != NGX_OK) {
+                return NGX_HTTP_UPSTREAM_INVALID_HEADER;
+            }
+
+            continue;
+        }
+
+        rc = ngx_http_proxy_v2_process_header_block(r, &parser, b);
+
+        if (rc == NGX_DONE) {
+            continue;
+        }
+
+        return (rc == NGX_AGAIN) ? NGX_HTTP_UPSTREAM_INVALID_HEADER : rc;
+    }
+}
+
+#endif
 
 
 static ngx_int_t
