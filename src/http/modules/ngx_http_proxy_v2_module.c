@@ -202,6 +202,8 @@ static ngx_int_t ngx_http_proxy_v2_read_data(ngx_http_proxy_v2_stream_t *s,
     ngx_event_pipe_t *p);
 static ngx_int_t ngx_http_proxy_v2_read_payload(ngx_http_proxy_v2_stream_t *s,
     ngx_event_pipe_t *p);
+static ssize_t ngx_http_proxy_v2_recv_payload(ngx_http_proxy_v2_conn_t *h2c,
+    ngx_chain_t *cl, ssize_t limit);
 static ngx_chain_t *ngx_http_proxy_v2_get_body_buf(ngx_event_pipe_t *p);
 static ngx_int_t ngx_http_proxy_v2_read_input(ngx_event_pipe_t *p);
 static ngx_int_t ngx_http_proxy_v2_update_window(ngx_event_pipe_t *p);
@@ -2265,8 +2267,9 @@ ngx_http_proxy_v2_lookup_stream(ngx_http_proxy_v2_conn_t *h2c, ngx_uint_t sid)
 
 
 /*
- * Frame handlers return NGX_DECLINED for invalid input and NGX_ERROR for
- * a local failure.  The dispatcher returns NGX_ABORT for a socket error.
+ * Frame handlers return NGX_DECLINED for invalid input, NGX_ERROR for a
+ * local failure and NGX_ABORT for a socket error.  A socket error always
+ * affects the whole connection, even when reading a stream's payload.
  */
 
 static ngx_int_t
@@ -2737,16 +2740,18 @@ static ngx_int_t
 ngx_http_proxy_v2_read_payload(ngx_http_proxy_v2_stream_t *s,
     ngx_event_pipe_t *p)
 {
-    size_t                       n;
-    ngx_buf_t                   *b, *dst;
+    ssize_t                      n, size;
+    ngx_buf_t                   *b;
     ngx_chain_t                 *cl;
+    ngx_http_proxy_v2_conn_t    *h2c;
     ngx_http_proxy_v2_parser_t  *parser;
 
-    b = &s->h2c->buffer;
-    parser = &s->h2c->parser;
+    h2c = s->h2c;
+    b = &h2c->buffer;
+    parser = &h2c->parser;
 
     while (parser->rest > parser->padding) {
-        if (b->pos == b->last) {
+        if (b->pos == b->last && !h2c->connection->read->ready) {
             return NGX_AGAIN;
         }
 
@@ -2757,12 +2762,25 @@ ngx_http_proxy_v2_read_payload(ngx_http_proxy_v2_stream_t *s,
             return NGX_ERROR;
         }
 
-        dst = cl->buf;
-        n = ngx_min(b->last - b->pos, dst->end - dst->last);
-        n = ngx_min(n, parser->rest - parser->padding);
+        size = parser->rest - parser->padding;
 
-        dst->last = ngx_cpymem(dst->last, b->pos, n);
-        b->pos += n;
+        if (b->pos != b->last) {
+            n = ngx_min(b->last - b->pos, cl->buf->end - cl->buf->last);
+            n = ngx_min(n, size);
+            ngx_memcpy(cl->buf->last, b->pos, n);
+            b->pos += n;
+
+        } else {
+            n = ngx_http_proxy_v2_recv_payload(h2c, cl, size);
+            if (n == NGX_AGAIN) {
+                return NGX_AGAIN;
+            }
+
+            if (n <= 0) {
+                return NGX_ABORT;
+            }
+        }
+
         parser->rest -= n;
 
         if (s->length != -1) {
@@ -2771,7 +2789,18 @@ ngx_http_proxy_v2_read_payload(ngx_http_proxy_v2_stream_t *s,
 
         /* Queue full buffers and leave a short read writable. */
 
-        if (dst->last == dst->end) {
+        while (n > 0) {
+            cl = p->free_raw_bufs;
+            size = cl->buf->end - cl->buf->last;
+
+            if (n < size) {
+                cl->buf->last += n;
+                break;
+            }
+
+            cl->buf->last = cl->buf->end;
+            n -= size;
+
             p->free_raw_bufs = cl->next;
             cl->next = NULL;
             *s->last_body = cl;
@@ -2780,6 +2809,62 @@ ngx_http_proxy_v2_read_payload(ngx_http_proxy_v2_stream_t *s,
     }
 
     return NGX_OK;
+}
+
+
+/*
+ * Read directly into the writable pipe buffers up to the end of the body
+ * bytes in this frame.  Read any padding and following frames into the
+ * empty connection buffer.  Return only the bytes read into the pipe.
+ */
+
+static ssize_t
+ngx_http_proxy_v2_recv_payload(ngx_http_proxy_v2_conn_t *h2c, ngx_chain_t *cl,
+    ssize_t limit)
+{
+    ssize_t            n, size;
+    ngx_buf_t         *b, buf;
+    ngx_chain_t       *last, saved, tail;
+    ngx_connection_t  *pc;
+
+    pc = h2c->connection;
+    b = &h2c->buffer;
+    b->pos = b->start;
+    b->last = b->start;
+
+    size = 0;
+
+    for (last = cl; /* void */ ; last = last->next) {
+        size += last->buf->end - last->buf->last;
+        if (size >= limit || last->next == NULL) {
+            break;
+        }
+    }
+
+    /* Temporarily end the chain with the connection buffer. */
+
+    saved = *last;
+
+    if (size > limit) {
+        buf = *last->buf;
+        buf.end -= size - limit;
+        last->buf = &buf;
+        size = limit;
+    }
+
+    tail.buf = b;
+    tail.next = NULL;
+    last->next = &tail;
+
+    n = pc->recv_chain(pc, cl, 0);
+    *last = saved;
+
+    if (n > size) {
+        b->last += n - size;
+        return size;
+    }
+
+    return n;
 }
 
 
