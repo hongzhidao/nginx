@@ -79,6 +79,8 @@ typedef struct {
 
 static ngx_int_t ngx_http_upstream_init_keepalive_peer(ngx_http_request_t *r,
     ngx_http_upstream_srv_conf_t *us);
+static ngx_inline ngx_uint_t ngx_http_upstream_keepalive_valid(
+    ngx_http_upstream_keepalive_srv_conf_t *conf, ngx_connection_t *c);
 static ngx_int_t ngx_http_upstream_get_keepalive_peer(ngx_peer_connection_t *pc,
     void *data);
 static void ngx_http_upstream_free_keepalive_peer(ngx_peer_connection_t *pc,
@@ -219,6 +221,18 @@ ngx_http_upstream_init_keepalive_peer(ngx_http_request_t *r,
 }
 
 
+static ngx_inline ngx_uint_t
+ngx_http_upstream_keepalive_valid(ngx_http_upstream_keepalive_srv_conf_t *conf,
+    ngx_connection_t *c)
+{
+    return !c->read->eof
+           && !c->read->error && !c->read->timedout
+           && !c->write->error && !c->write->timedout
+           && c->requests < conf->requests
+           && ngx_current_msec - c->start_time <= conf->time;
+}
+
+
 static ngx_int_t
 ngx_http_upstream_get_keepalive_peer(ngx_peer_connection_t *pc, void *data)
 {
@@ -327,22 +341,9 @@ ngx_http_upstream_free_keepalive_peer(ngx_peer_connection_t *pc, void *data,
     u = kp->upstream;
     c = pc->connection;
 
-    if (state & NGX_PEER_FAILED
-        || c == NULL
-        || c->read->eof
-        || c->read->error
-        || c->read->timedout
-        || c->write->error
-        || c->write->timedout)
+    if (state & NGX_PEER_FAILED || c == NULL
+        || !ngx_http_upstream_keepalive_valid(kp->conf, c))
     {
-        goto invalid;
-    }
-
-    if (c->requests >= kp->conf->requests) {
-        goto invalid;
-    }
-
-    if (ngx_current_msec - c->start_time > kp->conf->time) {
         goto invalid;
     }
 
