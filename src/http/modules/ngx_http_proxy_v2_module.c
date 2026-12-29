@@ -30,6 +30,7 @@ typedef struct {
     ngx_http_proxy_v2_state_e      state;
     u_char                         type;
     u_char                         flags;
+    u_char                         padding;
     unsigned                       continuation:1;
     unsigned                       end_stream:1;
 } ngx_http_proxy_v2_parser_t;
@@ -202,17 +203,20 @@ static void ngx_http_proxy_v2_recycle_output(ngx_http_proxy_v2_conn_t *h2c,
 static ngx_http_proxy_v2_stream_t *ngx_http_proxy_v2_lookup_stream(
     ngx_http_proxy_v2_conn_t *h2c, ngx_uint_t sid);
 static ngx_int_t ngx_http_proxy_v2_dispatch(ngx_http_proxy_v2_conn_t *h2c);
-static ssize_t ngx_http_proxy_v2_recv_connection(ngx_http_proxy_v2_conn_t *h2c);
+static ssize_t ngx_http_proxy_v2_recv_connection(ngx_http_proxy_v2_conn_t *h2c,
+    ngx_event_pipe_t *p);
 static ngx_int_t ngx_http_proxy_v2_start_frame(ngx_http_proxy_v2_conn_t *h2c);
 static ngx_int_t ngx_http_proxy_v2_charge_connection(
     ngx_http_proxy_v2_conn_t *h2c, size_t size);
-static ngx_int_t ngx_http_proxy_v2_process_frame(ngx_http_proxy_v2_conn_t *h2c);
+static ngx_int_t ngx_http_proxy_v2_process_frame(ngx_http_proxy_v2_conn_t *h2c,
+    ngx_event_pipe_t **pipe);
 static ngx_int_t ngx_http_proxy_v2_process_stream_frame(
-    ngx_http_proxy_v2_stream_t *s);
+    ngx_http_proxy_v2_stream_t *s, ngx_event_pipe_t **pipe);
 static ngx_int_t ngx_http_proxy_v2_read_headers(ngx_http_proxy_v2_stream_t *s);
 static ngx_int_t ngx_http_proxy_v2_process_header(ngx_http_request_t *r);
 static ngx_int_t ngx_http_proxy_v2_read_data(ngx_http_proxy_v2_stream_t *s,
-    ngx_event_pipe_t *p);
+    ngx_event_pipe_t **pipe);
+static void ngx_http_proxy_v2_commit_body(ngx_event_pipe_t *p, size_t n);
 static ngx_chain_t *ngx_http_proxy_v2_get_body_buf(ngx_event_pipe_t *p);
 static ngx_int_t ngx_http_proxy_v2_read_input(ngx_event_pipe_t *p);
 static ngx_int_t ngx_http_proxy_v2_update_window(ngx_event_pipe_t *p);
@@ -2411,12 +2415,16 @@ ngx_http_proxy_v2_dispatch(ngx_http_proxy_v2_conn_t *h2c)
     ngx_int_t          rc;
     ngx_uint_t         frames;
     ngx_connection_t  *pc;
+    ngx_event_pipe_t  *pipe;
 
     pc = h2c->connection;
     b = &h2c->buffer;
     frames = 0;
 
     for ( ;; ) {
+        /* A stream can lend its buffers for this read only. */
+        pipe = NULL;
+
         if (h2c->parser.state == ngx_http_proxy_v2_st_start) {
             if (frames == NGX_HTTP_PROXY_V2_READ_FRAMES) {
                 /* Let posted stream events drain their input first. */
@@ -2439,7 +2447,7 @@ ngx_http_proxy_v2_dispatch(ngx_http_proxy_v2_conn_t *h2c)
             frames++;
         }
 
-        rc = ngx_http_proxy_v2_process_frame(h2c);
+        rc = ngx_http_proxy_v2_process_frame(h2c, &pipe);
         if (rc == NGX_OK) {
             continue;
         }
@@ -2460,7 +2468,7 @@ ngx_http_proxy_v2_dispatch(ngx_http_proxy_v2_conn_t *h2c)
             break;
         }
 
-        n = ngx_http_proxy_v2_recv_connection(h2c);
+        n = ngx_http_proxy_v2_recv_connection(h2c, pipe);
         if (n == NGX_AGAIN) {
             break;
         }
@@ -2474,12 +2482,19 @@ ngx_http_proxy_v2_dispatch(ngx_http_proxy_v2_conn_t *h2c)
 }
 
 
+/*
+ * Read ahead into the connection buffer.  If a DATA frame is in progress,
+ * first fill the stream's writable buffers up to the end of its body bytes.
+ */
+
 static ssize_t
-ngx_http_proxy_v2_recv_connection(ngx_http_proxy_v2_conn_t *h2c)
+ngx_http_proxy_v2_recv_connection(ngx_http_proxy_v2_conn_t *h2c,
+    ngx_event_pipe_t *p)
 {
-    size_t             len;
+    size_t             len, limit, size;
     ssize_t            n;
-    ngx_buf_t         *b;
+    ngx_buf_t         *b, buf;
+    ngx_chain_t       *cl, **ll, *saved, cut, tail;
     ngx_connection_t  *pc;
 
     pc = h2c->connection;
@@ -2494,10 +2509,49 @@ ngx_http_proxy_v2_recv_connection(ngx_http_proxy_v2_conn_t *h2c)
     b->pos = b->start;
     b->last = b->start + len;
 
-    n = pc->recv(pc, b->last, b->end - b->last);
-    if (n > 0) {
-        b->last += n;
+    tail.buf = b;
+    tail.next = NULL;
+
+    cl = p ? p->free_raw_bufs : NULL;
+    size = 0;
+    limit = p ? h2c->parser.rest - h2c->parser.padding : 0;
+
+    for (ll = &cl; *ll; ll = &(*ll)->next) {
+        size += (*ll)->buf->end - (*ll)->buf->last;
+        if (size >= limit) {
+            break;
+        }
     }
+
+    /* Limit the last buffer without changing the pipe's buffer bounds. */
+
+    saved = *ll;
+
+    if (saved) {
+        buf = *saved->buf;
+        buf.end -= size - limit;
+        cut.buf = &buf;
+        cut.next = &tail;
+        *ll = &cut;
+        size = limit;
+
+    } else {
+        *ll = &tail;
+    }
+
+    n = pc->recv_chain(pc, cl, 0);
+    *ll = saved;
+
+    if (n <= 0) {
+        return n;
+    }
+
+    size = ngx_min(size, (size_t) n);
+    if (size) {
+        ngx_http_proxy_v2_commit_body(p, size);
+    }
+
+    b->last += n - size;
 
     return n;
 }
@@ -2560,7 +2614,8 @@ ngx_http_proxy_v2_charge_connection(ngx_http_proxy_v2_conn_t *h2c, size_t size)
 
 
 static ngx_int_t
-ngx_http_proxy_v2_process_frame(ngx_http_proxy_v2_conn_t *h2c)
+ngx_http_proxy_v2_process_frame(ngx_http_proxy_v2_conn_t *h2c,
+    ngx_event_pipe_t **pipe)
 {
     ngx_int_t                    rc;
     ngx_uint_t                   sid;
@@ -2585,7 +2640,7 @@ ngx_http_proxy_v2_process_frame(ngx_http_proxy_v2_conn_t *h2c)
         }
 
         if (s && !s->connection.error) {
-            rc = ngx_http_proxy_v2_process_stream_frame(s);
+            rc = ngx_http_proxy_v2_process_stream_frame(s, pipe);
 
             if (rc != NGX_DECLINED && rc != NGX_ERROR) {
                 return rc;
@@ -2603,7 +2658,8 @@ ngx_http_proxy_v2_process_frame(ngx_http_proxy_v2_conn_t *h2c)
 
 
 static ngx_int_t
-ngx_http_proxy_v2_process_stream_frame(ngx_http_proxy_v2_stream_t *s)
+ngx_http_proxy_v2_process_stream_frame(ngx_http_proxy_v2_stream_t *s,
+    ngx_event_pipe_t **pipe)
 {
     ngx_int_t                    rc;
     ngx_uint_t                   notify;
@@ -2627,8 +2683,9 @@ ngx_http_proxy_v2_process_stream_frame(ngx_http_proxy_v2_stream_t *s)
         rc = ngx_http_proxy_v2_read_headers(s);
 
     } else if (parser->type == NGX_HTTP_V2_DATA_FRAME) {
-        notify = (parser->rest != 0);
-        rc = ngx_http_proxy_v2_read_data(s, r->upstream->pipe);
+        /* Padding alone can exhaust the stream window. */
+        notify = (parser->flags & NGX_HTTP_V2_PADDED_FLAG);
+        rc = ngx_http_proxy_v2_read_data(s, pipe);
 
     } else {
         notify = 0;
@@ -3079,81 +3136,128 @@ ngx_http_proxy_v2_process_trailers(ngx_http_request_t *r,
 
 
 static ngx_int_t
-ngx_http_proxy_v2_read_data(ngx_http_proxy_v2_stream_t *s, ngx_event_pipe_t *p)
+ngx_http_proxy_v2_read_data(ngx_http_proxy_v2_stream_t *s,
+    ngx_event_pipe_t **pipe)
 {
-    u_char                      *pos, *last;
-    size_t                       n;
-    ngx_buf_t                   *b, *dst;
+    size_t                       n, size;
+    ngx_buf_t                   *b;
     ngx_chain_t                 *cl;
+    ngx_event_pipe_t            *p;
+    ngx_http_request_t          *r;
     ngx_http_proxy_v2_parser_t  *parser;
 
+    r = s->connection.data;
+    p = r->upstream->pipe;
     b = &s->h2c->buffer;
     parser = &s->h2c->parser;
 
-    if (parser->rest > s->recv_window) {
-        ngx_log_error(NGX_LOG_ERR, s->connection.log, 0,
-                      "upstream violated stream flow control");
-        return NGX_DECLINED;
-    }
-
-    if (b->last - b->pos < (ssize_t) parser->rest) {
-        return NGX_AGAIN;
-    }
-
-    /* Padding counts against the window but takes no space in the pipe. */
-
-    s->recv_window -= parser->rest;
-    p->read_length += NGX_HTTP_V2_FRAME_HEADER_SIZE + parser->rest;
-
-    pos = b->pos;
-    last = pos + parser->rest;
-
-    if (parser->flags & NGX_HTTP_V2_PADDED_FLAG) {
-        if (parser->rest == 0 || *pos >= parser->rest) {
+    if (parser->state == ngx_http_proxy_v2_st_header) {
+        if (parser->rest > s->recv_window) {
             ngx_log_error(NGX_LOG_ERR, s->connection.log, 0,
-                          "upstream sent DATA with invalid padding");
+                          "upstream violated stream flow control");
             return NGX_DECLINED;
         }
 
-        last -= *pos++;
-    }
+        if (parser->flags & NGX_HTTP_V2_PADDED_FLAG) {
+            if (parser->rest && b->pos == b->last) {
+                return NGX_AGAIN;
+            }
 
-    if (s->length != -1) {
-        if (last - pos > s->length) {
+            if (parser->rest == 0 || *b->pos >= parser->rest) {
+                ngx_log_error(NGX_LOG_ERR, s->connection.log, 0,
+                              "upstream sent DATA with invalid padding");
+                return NGX_DECLINED;
+            }
+
+            parser->padding = *b->pos++;
+            parser->rest--;
+            s->recv_window--;
+            p->read_length++;
+        }
+
+        size = parser->rest - parser->padding;
+
+        if (s->length != -1 && (off_t) size > s->length) {
             ngx_log_error(NGX_LOG_ERR, s->connection.log, 0,
                           "upstream sent response body larger "
                           "than indicated content length");
             return NGX_DECLINED;
         }
 
-        s->length -= last - pos;
+        p->read_length += NGX_HTTP_V2_FRAME_HEADER_SIZE;
+        parser->state = ngx_http_proxy_v2_st_payload;
     }
 
-    while (pos < last) {
-
-        /* The advertised window already accounts for this space. */
+    while (parser->rest > parser->padding) {
+        if (b->pos == b->last && !s->h2c->connection->read->ready) {
+            return NGX_AGAIN;
+        }
 
         cl = ngx_http_proxy_v2_get_body_buf(p);
         if (cl == NULL) {
             return NGX_ERROR;
         }
 
-        dst = cl->buf;
-        n = ngx_min(last - pos, dst->end - dst->last);
-        dst->last = ngx_cpymem(dst->last, pos, n);
-        pos += n;
-
-        /* Leave the last partial buffer writable for the next frame. */
-
-        if (dst->last == dst->end) {
-            p->free_raw_bufs = cl->next;
-            cl->next = NULL;
-            *s->last_body = cl;
-            s->last_body = &cl->next;
+        if (b->pos == b->last) {
+            *pipe = p;
+            return NGX_AGAIN;
         }
+
+        n = ngx_min(b->last - b->pos, cl->buf->end - cl->buf->last);
+        n = ngx_min(n, parser->rest - parser->padding);
+        ngx_memcpy(cl->buf->last, b->pos, n);
+        b->pos += n;
+        ngx_http_proxy_v2_commit_body(p, n);
     }
 
+    if (b->last - b->pos < (ssize_t) parser->rest) {
+        return NGX_AGAIN;
+    }
+
+    s->recv_window -= parser->rest;
+    p->read_length += parser->rest;
+
     return ngx_http_proxy_v2_skip_frame(parser, b);
+}
+
+
+/* Account for both preread and directly received body bytes. */
+
+static void
+ngx_http_proxy_v2_commit_body(ngx_event_pipe_t *p, size_t n)
+{
+    size_t                       size;
+    ngx_chain_t                 *cl;
+    ngx_http_proxy_v2_stream_t  *s;
+
+    s = p->input_ctx;
+    s->h2c->parser.rest -= n;
+    s->recv_window -= n;
+    p->read_length += n;
+
+    if (s->length != -1) {
+        s->length -= n;
+    }
+
+    while (n) {
+        cl = p->free_raw_bufs;
+        size = cl->buf->end - cl->buf->last;
+
+        if (n < size) {
+            cl->buf->last += n;
+            break;
+        }
+
+        cl->buf->last = cl->buf->end;
+        n -= size;
+
+        p->free_raw_bufs = cl->next;
+        cl->next = NULL;
+        *s->last_body = cl;
+        s->last_body = &cl->next;
+    }
+
+    ngx_post_event(s->connection.read, &ngx_posted_events);
 }
 
 
@@ -3475,6 +3579,7 @@ ngx_http_proxy_v2_parse_frame(ngx_http_proxy_v2_parser_t *parser, ngx_buf_t *b,
     b->pos += NGX_HTTP_V2_FRAME_HEADER_SIZE;
     parser->stream_id = sid;
     parser->state = ngx_http_proxy_v2_st_header;
+    parser->padding = 0;
 
     return NGX_OK;
 }
