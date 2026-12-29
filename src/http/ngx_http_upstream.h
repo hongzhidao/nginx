@@ -345,6 +345,9 @@ struct ngx_http_upstream_s {
 
     ngx_peer_connection_t            peer;
 
+    /* request I/O: the peer connection or a stream on it */
+    ngx_connection_t                *connection;
+
     ngx_event_pipe_t                *pipe;
 
     ngx_chain_t                     *request_bufs;
@@ -381,6 +384,8 @@ struct ngx_http_upstream_s {
 #endif
     ngx_int_t                      (*create_request)(ngx_http_request_t *r);
     ngx_int_t                      (*reinit_request)(ngx_http_request_t *r);
+    ngx_connection_t              *(*create_stream)(ngx_http_request_t *r);
+    void                           (*close_stream)(ngx_connection_t *c);
     ngx_int_t                      (*process_header)(ngx_http_request_t *r);
     void                           (*abort_request)(ngx_http_request_t *r);
     void                           (*finalize_request)(ngx_http_request_t *r,
