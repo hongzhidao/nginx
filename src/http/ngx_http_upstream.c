@@ -2194,6 +2194,8 @@ ngx_http_upstream_send_request(ngx_http_request_t *r, ngx_http_upstream_t *u,
         return;
     }
 
+    c = u->peer.connection;
+
     if (rc == NGX_AGAIN) {
         if (!c->write->ready || u->request_body_blocked) {
             ngx_add_timer(c->write, u->conf->send_timeout);
@@ -3051,6 +3053,10 @@ ngx_http_upstream_test_connect(ngx_connection_t *c)
 {
     int        err;
     socklen_t  len;
+
+    if (c->shared) {
+        return NGX_OK;
+    }
 
 #if (NGX_HAVE_KQUEUE)
 
