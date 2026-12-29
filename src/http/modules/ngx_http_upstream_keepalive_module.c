@@ -43,7 +43,7 @@ typedef struct {
 typedef struct {
     ngx_http_upstream_keepalive_srv_conf_t  *conf;
 
-    ngx_http_upstream_t               *upstream;
+    ngx_http_request_t                *request;
 
     void                              *data;
 
@@ -62,6 +62,8 @@ typedef struct {
 
 static ngx_int_t ngx_http_upstream_init_keepalive_peer(ngx_http_request_t *r,
     ngx_http_upstream_srv_conf_t *us);
+static ngx_uint_t ngx_http_upstream_keepalive_valid(ngx_connection_t *c,
+    void *data);
 static ngx_int_t ngx_http_upstream_get_keepalive_peer(ngx_peer_connection_t *pc,
     void *data);
 static void ngx_http_upstream_free_keepalive_peer(ngx_peer_connection_t *pc,
@@ -176,7 +178,7 @@ ngx_http_upstream_init_keepalive_peer(ngx_http_request_t *r,
     }
 
     kp->conf = kcf;
-    kp->upstream = r->upstream;
+    kp->request = r;
     kp->data = r->upstream->peer.data;
     kp->original_get_peer = r->upstream->peer.get;
     kp->original_free_peer = r->upstream->peer.free;
@@ -201,15 +203,29 @@ ngx_http_upstream_init_keepalive_peer(ngx_http_request_t *r,
 }
 
 
+static ngx_uint_t
+ngx_http_upstream_keepalive_valid(ngx_connection_t *c, void *data)
+{
+    ngx_http_upstream_keepalive_srv_conf_t  *conf = data;
+
+    return !c->read->eof
+           && !c->read->error && !c->read->timedout
+           && !c->write->error && !c->write->timedout
+           && c->requests < conf->requests
+           && ngx_current_msec - c->start_time <= conf->time;
+}
+
+
 static ngx_int_t
 ngx_http_upstream_get_keepalive_peer(ngx_peer_connection_t *pc, void *data)
 {
     ngx_http_upstream_keepalive_peer_data_t  *kp = data;
     ngx_http_upstream_keepalive_cache_t      *item;
 
-    ngx_int_t          rc;
-    ngx_queue_t       *q, *cache;
-    ngx_connection_t  *c;
+    ngx_int_t             rc;
+    ngx_queue_t          *q, *cache;
+    ngx_connection_t     *c;
+    ngx_http_upstream_t  *u;
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, pc->log, 0,
                    "get keepalive peer");
@@ -220,6 +236,18 @@ ngx_http_upstream_get_keepalive_peer(ngx_peer_connection_t *pc, void *data)
 
     if (rc != NGX_OK) {
         return rc;
+    }
+
+    u = kp->request->upstream;
+
+    /* The protocol can open a stream before we check the idle cache. */
+
+    if (u->get_active) {
+        rc = u->get_active(kp->request, ngx_http_upstream_keepalive_valid,
+                           kp->conf);
+        if (rc != NGX_DECLINED) {
+            return rc;
+        }
     }
 
     /* search cache for suitable connection */
@@ -233,7 +261,7 @@ ngx_http_upstream_get_keepalive_peer(ngx_peer_connection_t *pc, void *data)
         item = ngx_queue_data(q, ngx_http_upstream_keepalive_cache_t, queue);
         c = item->connection;
 
-        if (kp->conf->local && item->tag != kp->upstream->conf) {
+        if (kp->conf->local && item->tag != u->conf) {
             continue;
         }
 
@@ -290,25 +318,12 @@ ngx_http_upstream_free_keepalive_peer(ngx_peer_connection_t *pc, void *data,
 
     /* cache valid connections */
 
-    u = kp->upstream;
+    u = kp->request->upstream;
     c = pc->connection;
 
-    if (state & NGX_PEER_FAILED
-        || c == NULL
-        || c->read->eof
-        || c->read->error
-        || c->read->timedout
-        || c->write->error
-        || c->write->timedout)
+    if (state & NGX_PEER_FAILED || c == NULL
+        || !ngx_http_upstream_keepalive_valid(c, kp->conf))
     {
-        goto invalid;
-    }
-
-    if (c->requests >= kp->conf->requests) {
-        goto invalid;
-    }
-
-    if (ngx_current_msec - c->start_time > kp->conf->time) {
         goto invalid;
     }
 

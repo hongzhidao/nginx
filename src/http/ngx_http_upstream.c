@@ -1647,11 +1647,15 @@ ngx_http_upstream_connect(ngx_http_request_t *r, ngx_http_upstream_t *u)
 
     /* rc == NGX_OK || rc == NGX_AGAIN || rc == NGX_DONE */
 
-    c = u->peer.connection;
+    u->peer.connection->requests++;
 
-    c->requests++;
+    /* Peer selection may already have opened a stream on a live socket. */
 
-    u->connection = c;
+    if (u->connection == NULL) {
+        u->connection = u->peer.connection;
+    }
+
+    c = u->connection;
 
     c->data = r;
 
@@ -1691,7 +1695,7 @@ ngx_http_upstream_connect(ngx_http_request_t *r, ngx_http_upstream_t *u)
 
     u->writer.out = NULL;
     u->writer.last = &u->writer.out;
-    u->writer.connection = u->connection;
+    u->writer.connection = c;
     u->writer.limit = clcf->sendfile_max_chunk;
 
     if (u->request_sent || u->response_received) {
@@ -1740,8 +1744,8 @@ ngx_http_upstream_connect(ngx_http_request_t *r, ngx_http_upstream_t *u)
 
 #if (NGX_HTTP_SSL)
 
-    if (u->ssl && c->ssl == NULL) {
-        ngx_http_upstream_ssl_init_connection(r, u, c);
+    if (u->ssl && u->peer.connection->ssl == NULL) {
+        ngx_http_upstream_ssl_init_connection(r, u, u->peer.connection);
         return;
     }
 
@@ -2162,39 +2166,39 @@ ngx_http_upstream_send_request(ngx_http_request_t *r, ngx_http_upstream_t *u,
     ngx_int_t          rc;
     ngx_connection_t  *c;
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+    c = u->connection;
+
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0,
                    "http upstream send request");
 
     if (u->state->connect_time == (ngx_msec_t) -1) {
         u->state->connect_time = ngx_current_msec - u->start_time;
     }
 
-    if (!u->request_sent
-        && ngx_http_upstream_test_connect(u->peer.connection) != NGX_OK)
-    {
-        ngx_http_upstream_next(r, u, NGX_HTTP_UPSTREAM_FT_ERROR);
-        return;
-    }
-
-    c = u->connection;
-
-    if (!u->request_sent && u->create_stream) {
-        if (c->write->timer_set) {
-            ngx_del_timer(c->write);
-        }
-
-        c = u->create_stream(r);
-        if (c == NULL) {
-            ngx_http_upstream_finalize_request(r, u,
-                                               NGX_HTTP_INTERNAL_SERVER_ERROR);
+    if (!u->request_sent && c == u->peer.connection) {
+        if (ngx_http_upstream_test_connect(c) != NGX_OK) {
+            ngx_http_upstream_next(r, u, NGX_HTTP_UPSTREAM_FT_ERROR);
             return;
         }
 
-        u->connection = c;
-        u->writer.connection = c;
+        if (u->create_stream) {
+            if (c->write->timer_set) {
+                ngx_del_timer(c->write);
+            }
 
-        c->read->handler = ngx_http_upstream_handler;
-        c->write->handler = ngx_http_upstream_handler;
+            c = u->create_stream(r);
+            if (c == NULL) {
+                ngx_http_upstream_finalize_request(r, u,
+                                               NGX_HTTP_INTERNAL_SERVER_ERROR);
+                return;
+            }
+
+            u->connection = c;
+            u->writer.connection = c;
+
+            c->read->handler = ngx_http_upstream_handler;
+            c->write->handler = ngx_http_upstream_handler;
+        }
     }
 
     c->log->action = "sending request to upstream";
