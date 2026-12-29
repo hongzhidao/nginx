@@ -337,6 +337,8 @@ typedef struct {
 
 typedef void (*ngx_http_upstream_handler_pt)(ngx_http_request_t *r,
     ngx_http_upstream_t *u);
+typedef ngx_uint_t (*ngx_http_upstream_valid_pt)(ngx_connection_t *c,
+    void *data);
 
 
 struct ngx_http_upstream_s {
@@ -382,6 +384,9 @@ struct ngx_http_upstream_s {
 #endif
     ngx_int_t                      (*create_request)(ngx_http_request_t *r);
     ngx_int_t                      (*reinit_request)(ngx_http_request_t *r);
+    ngx_int_t                      (*get_active)(ngx_http_request_t *r,
+                                         ngx_http_upstream_valid_pt valid,
+                                         void *data);
     ngx_int_t                      (*process_header)(ngx_http_request_t *r);
     void                           (*abort_request)(ngx_http_request_t *r);
     void                           (*finalize_request)(ngx_http_request_t *r,
