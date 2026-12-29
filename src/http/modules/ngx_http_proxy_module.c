@@ -3644,7 +3644,6 @@ ngx_http_proxy_create_loc_conf(ngx_conf_t *cf)
 
     /* the hardcoded values */
     conf->upstream.cyclic_temp_file = 0;
-    conf->upstream.change_buffering = 1;
     conf->upstream.pass_early_hints = 1;
 
     conf->headers_source = NGX_CONF_UNSET_PTR;
@@ -4074,6 +4073,13 @@ ngx_http_proxy_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 
     ngx_conf_merge_uint_value(conf->http_version, prev->http_version,
                               NGX_HTTP_VERSION_11);
+
+    if (conf->http_version == NGX_HTTP_VERSION_20) {
+        conf->upstream.preserve_output = 1;
+
+    } else {
+        conf->upstream.change_buffering = 1;
+    }
 
     ngx_conf_merge_uint_value(conf->headers_hash_max_size,
                               prev->headers_hash_max_size, 512);
