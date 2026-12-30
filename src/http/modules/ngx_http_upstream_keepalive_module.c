@@ -43,7 +43,7 @@ typedef struct {
 typedef struct {
     ngx_http_upstream_keepalive_srv_conf_t  *conf;
 
-    ngx_http_request_t                *request;
+    ngx_http_upstream_t               *upstream;
 
     void                              *data;
 
@@ -178,7 +178,7 @@ ngx_http_upstream_init_keepalive_peer(ngx_http_request_t *r,
     }
 
     kp->conf = kcf;
-    kp->request = r;
+    kp->upstream = r->upstream;
     kp->data = r->upstream->peer.data;
     kp->original_get_peer = r->upstream->peer.get;
     kp->original_free_peer = r->upstream->peer.free;
@@ -222,10 +222,10 @@ ngx_http_upstream_get_keepalive_peer(ngx_peer_connection_t *pc, void *data)
     ngx_http_upstream_keepalive_peer_data_t  *kp = data;
     ngx_http_upstream_keepalive_cache_t      *item;
 
-    ngx_int_t             rc;
-    ngx_queue_t          *q, *cache;
-    ngx_connection_t     *c;
-    ngx_http_upstream_t  *u;
+    ngx_int_t                    rc;
+    ngx_queue_t                 *q, *cache;
+    ngx_connection_t            *c;
+    ngx_http_upstream_stream_t  *stream;
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, pc->log, 0,
                    "get keepalive peer");
@@ -238,13 +238,13 @@ ngx_http_upstream_get_keepalive_peer(ngx_peer_connection_t *pc, void *data)
         return rc;
     }
 
-    u = kp->request->upstream;
-
     /* The protocol can open a stream before we check the idle cache. */
 
-    if (u->get_active) {
-        rc = u->get_active(kp->request, ngx_http_upstream_keepalive_valid,
-                           kp->conf);
+    stream = kp->upstream->stream;
+
+    if (stream && stream->get_active) {
+        rc = stream->get_active(stream->request,
+                                ngx_http_upstream_keepalive_valid, kp->conf);
         if (rc != NGX_DECLINED) {
             return rc;
         }
@@ -261,7 +261,7 @@ ngx_http_upstream_get_keepalive_peer(ngx_peer_connection_t *pc, void *data)
         item = ngx_queue_data(q, ngx_http_upstream_keepalive_cache_t, queue);
         c = item->connection;
 
-        if (kp->conf->local && item->tag != u->conf) {
+        if (kp->conf->local && item->tag != kp->upstream->conf) {
             continue;
         }
 
@@ -318,7 +318,7 @@ ngx_http_upstream_free_keepalive_peer(ngx_peer_connection_t *pc, void *data,
 
     /* cache valid connections */
 
-    u = kp->request->upstream;
+    u = kp->upstream;
     c = pc->connection;
 
     if (state & NGX_PEER_FAILED || c == NULL

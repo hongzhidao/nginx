@@ -1577,6 +1577,17 @@ ngx_http_upstream_check_broken_connection(ngx_http_request_t *r,
 }
 
 
+static ngx_inline ngx_connection_t *
+ngx_http_upstream_connection(ngx_http_upstream_t *u)
+{
+    if (u->stream && u->stream->connection) {
+        return u->stream->connection;
+    }
+
+    return u->peer.connection;
+}
+
+
 static void
 ngx_http_upstream_connect(ngx_http_request_t *r, ngx_http_upstream_t *u)
 {
@@ -1651,11 +1662,7 @@ ngx_http_upstream_connect(ngx_http_request_t *r, ngx_http_upstream_t *u)
 
     /* Peer selection may already have opened a stream on a live socket. */
 
-    if (u->connection == NULL) {
-        u->connection = u->peer.connection;
-    }
-
-    c = u->connection;
+    c = ngx_http_upstream_connection(u);
 
     c->data = r;
 
@@ -1758,13 +1765,9 @@ ngx_http_upstream_connect(ngx_http_request_t *r, ngx_http_upstream_t *u)
 static void
 ngx_http_upstream_close_stream(ngx_http_upstream_t *u)
 {
-    ngx_connection_t  *c;
-
-    c = u->connection;
-    u->connection = NULL;
-
-    if (c && c != u->peer.connection && u->close_stream) {
-        u->close_stream(c);
+    if (u->stream && u->stream->connection) {
+        u->stream->close(u->stream->connection);
+        u->stream->connection = NULL;
     }
 }
 
@@ -2166,7 +2169,7 @@ ngx_http_upstream_send_request(ngx_http_request_t *r, ngx_http_upstream_t *u,
     ngx_int_t          rc;
     ngx_connection_t  *c;
 
-    c = u->connection;
+    c = ngx_http_upstream_connection(u);
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0,
                    "http upstream send request");
@@ -2181,19 +2184,19 @@ ngx_http_upstream_send_request(ngx_http_request_t *r, ngx_http_upstream_t *u,
             return;
         }
 
-        if (u->create_stream) {
+        if (u->stream) {
             if (c->write->timer_set) {
                 ngx_del_timer(c->write);
             }
 
-            c = u->create_stream(r);
+            c = u->stream->open(r);
             if (c == NULL) {
                 ngx_http_upstream_finalize_request(r, u,
                                                NGX_HTTP_INTERNAL_SERVER_ERROR);
                 return;
             }
 
-            u->connection = c;
+            u->stream->connection = c;
             u->writer.connection = c;
 
             c->read->handler = ngx_http_upstream_handler;
@@ -2424,7 +2427,7 @@ ngx_http_upstream_send_request_handler(ngx_http_request_t *r,
 {
     ngx_connection_t  *c;
 
-    c = u->connection;
+    c = ngx_http_upstream_connection(u);
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "http upstream send request handler");
@@ -2484,7 +2487,7 @@ ngx_http_upstream_process_header(ngx_http_request_t *r, ngx_http_upstream_t *u)
     ngx_int_t          rc;
     ngx_connection_t  *c;
 
-    c = u->connection;
+    c = ngx_http_upstream_connection(u);
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0,
                    "http upstream process header");
@@ -2503,7 +2506,7 @@ ngx_http_upstream_process_header(ngx_http_request_t *r, ngx_http_upstream_t *u)
         return;
     }
 
-    if (u->create_stream) {
+    if (u->stream) {
         /* Leave early socket input to the connection reader. */
         if (!u->request_sent) {
             return;
@@ -2579,7 +2582,7 @@ again:
         rc = u->process_header(r);
 
         if (rc == NGX_AGAIN) {
-            if (u->create_stream) {
+            if (u->stream) {
                 return;
             }
 
@@ -3550,7 +3553,7 @@ ngx_http_upstream_send_response(ngx_http_request_t *r, ngx_http_upstream_t *u)
     p->tag = u->output.tag;
     p->bufs = u->conf->bufs;
     p->busy_size = u->conf->busy_buffers_size;
-    p->upstream = u->connection;
+    p->upstream = ngx_http_upstream_connection(u);
     p->downstream = c;
     p->pool = r->pool;
     p->log = c->log;
@@ -3982,7 +3985,7 @@ ngx_http_upstream_process_non_buffered_upstream(ngx_http_request_t *r,
 {
     ngx_connection_t  *c;
 
-    c = u->connection;
+    c = ngx_http_upstream_connection(u);
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0,
                    "http upstream process non buffered upstream");
@@ -4014,7 +4017,7 @@ ngx_http_upstream_process_non_buffered_request(ngx_http_request_t *r,
 
     u = r->upstream;
     downstream = r->connection;
-    upstream = u->connection;
+    upstream = ngx_http_upstream_connection(u);
 
     b = &u->buffer;
 
@@ -4416,8 +4419,8 @@ ngx_http_upstream_process_upstream(ngx_http_request_t *r,
     ngx_event_pipe_t  *p;
     ngx_connection_t  *c;
 
-    c = u->connection;
     p = u->pipe;
+    c = p->upstream;
     rev = c->read;
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0,
@@ -4818,6 +4821,8 @@ ngx_http_upstream_next(ngx_http_request_t *r, ngx_http_upstream_t *u,
 static void
 ngx_http_upstream_finalize_state(ngx_http_upstream_t *u)
 {
+    ngx_connection_t  *c;
+
     if (u->state == NULL || u->state->response_time != (ngx_msec_t) -1) {
         return;
     }
@@ -4830,8 +4835,10 @@ ngx_http_upstream_finalize_state(ngx_http_upstream_t *u)
         u->state->response_length = u->pipe->read_length;
     }
 
-    if (u->connection) {
-        u->state->bytes_sent = u->connection->sent;
+    c = ngx_http_upstream_connection(u);
+
+    if (c) {
+        u->state->bytes_sent = c->sent;
     }
 }
 

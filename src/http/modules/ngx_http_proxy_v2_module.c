@@ -83,6 +83,7 @@ typedef struct {
 
 typedef struct {
     ngx_http_proxy_ctx_t           ctx;
+    ngx_http_upstream_stream_t     stream;
     ngx_queue_t                   *active;
 
     ngx_uint_t                     fragment_state;
@@ -385,14 +386,17 @@ ngx_http_proxy_v2_handler(ngx_http_request_t *r)
 
     u->create_request = ngx_http_proxy_v2_create_request;
     u->reinit_request = ngx_http_proxy_v2_reinit_request;
-    u->create_stream = ngx_http_proxy_v2_create_stream;
-    u->close_stream = ngx_http_proxy_v2_close_stream;
     u->process_header = ngx_http_proxy_v2_process_header;
     u->abort_request = ngx_http_proxy_v2_abort_request;
     u->finalize_request = ngx_http_proxy_v2_finalize_request;
 
+    u->stream = &ctx->stream;
+    u->stream->request = r;
+    u->stream->open = ngx_http_proxy_v2_create_stream;
+    u->stream->close = ngx_http_proxy_v2_close_stream;
+
     if (ngx_http_proxy_v2_fixed_identity(plcf, u->ssl)) {
-        u->get_active = ngx_http_proxy_v2_get_active;
+        u->stream->get_active = ngx_http_proxy_v2_get_active;
     }
 
     if (plcf->redirects) {
@@ -1220,10 +1224,10 @@ ngx_http_proxy_v2_get_active(ngx_http_request_t *r,
             continue;
         }
 
-        /* Publish the socket only once close_stream() can release it. */
+        /* Publish the socket only once the stream can release it. */
 
-        u->connection = ngx_http_proxy_v2_open_stream(r, h2c);
-        if (u->connection == NULL) {
+        ctx->stream.connection = ngx_http_proxy_v2_open_stream(r, h2c);
+        if (ctx->stream.connection == NULL) {
             return NGX_ERROR;
         }
 
@@ -2116,7 +2120,7 @@ ngx_http_proxy_v2_body_output_filter(void *data, ngx_chain_t *in)
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "http proxy output filter");
 
-    s = (ngx_http_proxy_v2_stream_t *) r->upstream->connection;
+    s = (ngx_http_proxy_v2_stream_t *) r->upstream->stream->connection;
     h2c = s->h2c;
 
     if (h2c->failed || s->connection.error) {
@@ -2820,7 +2824,7 @@ ngx_http_proxy_v2_process_header(ngx_http_request_t *r)
     }
 #endif
 
-    s = (ngx_http_proxy_v2_stream_t *) r->upstream->connection;
+    s = (ngx_http_proxy_v2_stream_t *) r->upstream->stream->connection;
 
     if (s->early_hints_pending) {
         s->early_hints_pending = 0;

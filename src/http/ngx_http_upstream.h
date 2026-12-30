@@ -341,14 +341,24 @@ typedef ngx_uint_t (*ngx_http_upstream_valid_pt)(ngx_connection_t *c,
     void *data);
 
 
+typedef struct {
+    ngx_http_request_t              *request;
+    ngx_connection_t                *connection;  /* current attempt */
+
+    ngx_int_t                      (*get_active)(ngx_http_request_t *r,
+                                         ngx_http_upstream_valid_pt valid,
+                                         void *data);
+    ngx_connection_t              *(*open)(ngx_http_request_t *r);
+    void                           (*close)(ngx_connection_t *c);
+} ngx_http_upstream_stream_t;
+
+
 struct ngx_http_upstream_s {
     ngx_http_upstream_handler_pt     read_event_handler;
     ngx_http_upstream_handler_pt     write_event_handler;
 
     ngx_peer_connection_t            peer;
-
-    /* request I/O: the peer connection or a stream on it */
-    ngx_connection_t                *connection;
+    ngx_http_upstream_stream_t      *stream;
 
     ngx_event_pipe_t                *pipe;
 
@@ -386,11 +396,6 @@ struct ngx_http_upstream_s {
 #endif
     ngx_int_t                      (*create_request)(ngx_http_request_t *r);
     ngx_int_t                      (*reinit_request)(ngx_http_request_t *r);
-    ngx_int_t                      (*get_active)(ngx_http_request_t *r,
-                                         ngx_http_upstream_valid_pt valid,
-                                         void *data);
-    ngx_connection_t              *(*create_stream)(ngx_http_request_t *r);
-    void                           (*close_stream)(ngx_connection_t *c);
     ngx_int_t                      (*process_header)(ngx_http_request_t *r);
     void                           (*abort_request)(ngx_http_request_t *r);
     void                           (*finalize_request)(ngx_http_request_t *r,
