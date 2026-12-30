@@ -99,6 +99,7 @@ static void ngx_http_upstream_dummy_handler(ngx_http_request_t *r,
     ngx_http_upstream_t *u);
 static void ngx_http_upstream_next(ngx_http_request_t *r,
     ngx_http_upstream_t *u, ngx_uint_t ft_type);
+static void ngx_http_upstream_finalize_state(ngx_http_upstream_t *u);
 static void ngx_http_upstream_cleanup(void *data);
 static void ngx_http_upstream_finalize_request(ngx_http_request_t *r,
     ngx_http_upstream_t *u, ngx_int_t rc);
@@ -2526,6 +2527,11 @@ ngx_http_upstream_process_header(ngx_http_request_t *r, ngx_http_upstream_t *u)
         }
     }
 
+    if (u->create_stream && c->error) {
+        /* The connection writer reported a failure on the read event. */
+        goto again;
+    }
+
     if (u->buffer.start == NULL) {
         u->buffer.start = ngx_palloc(r->pool, u->conf->buffer_size);
         if (u->buffer.start == NULL) {
@@ -2652,6 +2658,11 @@ again:
     }
 
 done:
+
+    if (rc == NGX_ABORT) {
+        ngx_http_upstream_next(r, u, NGX_HTTP_UPSTREAM_FT_ERROR);
+        return;
+    }
 
     if (rc == NGX_HTTP_UPSTREAM_INVALID_HEADER) {
         ngx_http_upstream_next(r, u, NGX_HTTP_UPSTREAM_FT_INVALID_HEADER);
@@ -4680,12 +4691,7 @@ ngx_http_upstream_next(ngx_http_request_t *r, ngx_http_upstream_t *u,
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "http next upstream, %xi", ft_type);
 
-    u->state->response_time = ngx_current_msec - u->start_time;
-
-    if (u->connection) {
-        u->state->bytes_sent = u->connection->sent;
-    }
-
+    ngx_http_upstream_finalize_state(u);
     ngx_http_upstream_close_stream(u);
 
     if (u->peer.sockaddr) {
@@ -4835,6 +4841,27 @@ ngx_http_upstream_next(ngx_http_request_t *r, ngx_http_upstream_t *u,
 
 
 static void
+ngx_http_upstream_finalize_state(ngx_http_upstream_t *u)
+{
+    if (u->state == NULL || u->state->response_time != (ngx_msec_t) -1) {
+        return;
+    }
+
+    u->state->response_time = ngx_current_msec - u->start_time;
+
+    if (u->pipe && u->pipe->read_length) {
+        u->state->bytes_received += u->pipe->read_length
+                                    - u->pipe->preread_size;
+        u->state->response_length = u->pipe->read_length;
+    }
+
+    if (u->connection) {
+        u->state->bytes_sent = u->connection->sent;
+    }
+}
+
+
+static void
 ngx_http_upstream_cleanup(void *data)
 {
     ngx_http_request_t *r = data;
@@ -4869,19 +4896,7 @@ ngx_http_upstream_finalize_request(ngx_http_request_t *r,
         u->resolved->ctx = NULL;
     }
 
-    if (u->state && u->state->response_time == (ngx_msec_t) -1) {
-        u->state->response_time = ngx_current_msec - u->start_time;
-
-        if (u->pipe && u->pipe->read_length) {
-            u->state->bytes_received += u->pipe->read_length
-                                        - u->pipe->preread_size;
-            u->state->response_length = u->pipe->read_length;
-        }
-
-        if (u->connection) {
-            u->state->bytes_sent = u->connection->sent;
-        }
-    }
+    ngx_http_upstream_finalize_state(u);
 
     u->finalize_request(r, rc);
 
