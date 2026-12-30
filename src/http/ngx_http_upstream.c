@@ -2148,7 +2148,7 @@ ngx_http_upstream_reinit(ngx_http_request_t *r, ngx_http_upstream_t *u)
 
 #if (NGX_HTTP_CACHE)
 
-    if (r->cache) {
+    if (r->cache && u->buffer.start) {
         u->buffer.pos += r->cache->header_start;
     }
 
