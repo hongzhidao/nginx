@@ -12,6 +12,7 @@
 
 
 static ngx_int_t ngx_event_pipe_read_upstream(ngx_event_pipe_t *p);
+static ngx_int_t ngx_event_pipe_make_space(ngx_event_pipe_t *p);
 static ngx_inline ngx_uint_t ngx_event_pipe_downstream_ready(
     ngx_event_pipe_t *p);
 static ngx_int_t ngx_event_pipe_write_to_downstream(ngx_event_pipe_t *p);
@@ -63,18 +64,20 @@ ngx_event_pipe(ngx_event_pipe_t *p, ngx_int_t do_write)
         do_write = 1;
     }
 
-    if (p->upstream && p->update_window && p->update_window(p) != NGX_OK) {
-        return NGX_ABORT;
-    }
-
     if (p->upstream
         && p->upstream->fd != (ngx_socket_t) -1)
     {
         rev = p->upstream->read;
 
-        flags = (rev->eof || rev->error) ? NGX_CLOSE_EVENT : 0;
+        if (p->rearm_input) {
+            rc = p->rearm_input(p);
 
-        if (ngx_handle_read_event(rev, flags) != NGX_OK) {
+        } else {
+            flags = (rev->eof || rev->error) ? NGX_CLOSE_EVENT : 0;
+            rc = ngx_handle_read_event(rev, flags);
+        }
+
+        if (rc != NGX_OK) {
             return NGX_ABORT;
         }
 
@@ -159,18 +162,13 @@ ngx_event_pipe_read_upstream(ngx_event_pipe_t *p)
         /* Give downstream a chance to recycle new input before spilling. */
 
         if (rc == NGX_BUSY && !p->read && !p->cacheable && p->in) {
-            if (ngx_event_pipe_downstream_ready(p)) {
-                p->upstream_blocked = 1;
-
-            } else if (p->temp_file->offset < p->max_temp_file_size) {
-                rc = ngx_event_pipe_write_chain_to_temp_file(p);
-                if (rc != NGX_OK) {
-                    return rc;
-                }
-
-                /* A synchronous write freed space for pending input. */
-                p->read = 1;
+            rc = ngx_event_pipe_make_space(p);
+            if (rc != NGX_OK) {
+                return rc;
             }
+
+            /* A synchronous write freed space for pending input. */
+            p->read = 1;
         }
 
         goto done;
@@ -283,33 +281,9 @@ ngx_event_pipe_read_upstream(ngx_event_pipe_t *p)
                 chain->buf = b;
                 chain->next = NULL;
 
-            } else if (!p->cacheable && ngx_event_pipe_downstream_ready(p)) {
-                /*
-                 * if the bufs are not needed to be saved in a cache and
-                 * a downstream is ready then write the bufs to a downstream
-                 */
+            } else {
 
-                p->upstream_blocked = 1;
-
-                ngx_log_debug0(NGX_LOG_DEBUG_EVENT, p->log, 0,
-                               "pipe downstream ready");
-
-                break;
-
-            } else if (p->cacheable
-                       || p->temp_file->offset < p->max_temp_file_size)
-            {
-
-                /*
-                 * if it is allowed, then save some bufs from p->in
-                 * to a temporary file, and add them to a p->out chain
-                 */
-
-                rc = ngx_event_pipe_write_chain_to_temp_file(p);
-
-                ngx_log_debug1(NGX_LOG_DEBUG_EVENT, p->log, 0,
-                               "pipe temp offset: %O", p->temp_file->offset);
-
+                rc = ngx_event_pipe_make_space(p);
                 if (rc == NGX_BUSY) {
                     break;
                 }
@@ -320,15 +294,6 @@ ngx_event_pipe_read_upstream(ngx_event_pipe_t *p)
 
                 chain = p->free_raw_bufs;
                 p->free_raw_bufs = NULL;
-
-            } else {
-
-                /* there are no bufs to read in */
-
-                ngx_log_debug0(NGX_LOG_DEBUG_EVENT, p->log, 0,
-                               "no pipe bufs to read in");
-
-                break;
             }
 
             n = p->upstream->recv_chain(p->upstream, chain, limit);
@@ -519,6 +484,37 @@ done:
     }
 
     return NGX_OK;
+}
+
+
+/* Try downstream first.  Only a synchronous file write frees buffers now. */
+
+static ngx_int_t
+ngx_event_pipe_make_space(ngx_event_pipe_t *p)
+{
+    ngx_int_t  rc;
+
+    if (!p->cacheable && ngx_event_pipe_downstream_ready(p)) {
+        p->upstream_blocked = 1;
+
+        ngx_log_debug0(NGX_LOG_DEBUG_EVENT, p->log, 0, "pipe downstream ready");
+
+        return NGX_BUSY;
+    }
+
+    if (!p->cacheable && p->temp_file->offset >= p->max_temp_file_size) {
+        ngx_log_debug0(NGX_LOG_DEBUG_EVENT, p->log, 0,
+                       "no pipe bufs to read in");
+
+        return NGX_BUSY;
+    }
+
+    rc = ngx_event_pipe_write_chain_to_temp_file(p);
+
+    ngx_log_debug1(NGX_LOG_DEBUG_EVENT, p->log, 0,
+                   "pipe temp offset: %O", p->temp_file->offset);
+
+    return rc;
 }
 
 

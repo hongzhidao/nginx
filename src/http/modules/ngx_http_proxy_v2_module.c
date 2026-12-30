@@ -419,7 +419,7 @@ ngx_http_proxy_v2_handler(ngx_http_request_t *r)
     u->pipe->pool = r->pool;
     u->pipe->bufs = u->conf->bufs;
     u->pipe->read_input = ngx_http_proxy_v2_read_input;
-    u->pipe->update_window = ngx_http_proxy_v2_update_window;
+    u->pipe->rearm_input = ngx_http_proxy_v2_update_window;
 
     u->accel = 1;
 
